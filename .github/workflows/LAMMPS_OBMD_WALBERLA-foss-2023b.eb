@@ -28,6 +28,7 @@ builddependencies = [
     ('CMake', '3.27.6'),
     ('pkgconf', '2.0.3'),
     ('archspec', '0.2.2'),
+    ('PyYAML', '6.0.1'),
 ]
 dependencies = [
     ('Boost', '1.83.0'),
