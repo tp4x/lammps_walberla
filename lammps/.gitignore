@@ -62,5 +62,5 @@ src/Makefile.package.settings-e
 /install
 .Rhistory
 
-!cmake/etc/profile.d/lammps.csh.in
-!cmake/etc/profile.d/lammps.sh.in
+#cmake/etc/profile.d/lammps.csh.in
+#cmake/etc/profile.d/lammps.sh.in
