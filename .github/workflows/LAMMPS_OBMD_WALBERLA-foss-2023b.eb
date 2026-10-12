@@ -97,9 +97,9 @@ configopts = (
 if ARCH == 'x86_64':
     # The EESSI x86_64 target in this workflow builds with AVX2-enabled kernels.
     # Keep waLBerla AVX support aligned to avoid unresolved AVX symbols at link time.
-    configopts += ' -DESPRESSO_BUILD_WITH_WALBERLA_AVX=ON '
+    configopts += ' -DESPRESSO_BUILD_WITH_WALBERLA_AVX=ON'
 else:
-    configopts += ' -DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF '
+    configopts += ' -DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF'
 # Excluded packages due to requiring additional (non-trivial) deps
 # - ADIOS
 # - LATTE
