@@ -93,7 +93,7 @@ configopts = (
     '-DBUILD_MPI=ON '
     '-DBUILD_SHARED_LIBS=ON '
     '-DCMAKE_CXX_STANDARD=20 '
-    '-DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF '
+    '-DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF  '
 )
 # Excluded packages due to requiring additional (non-trivial) deps
 # - ADIOS
