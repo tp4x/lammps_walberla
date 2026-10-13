@@ -36,7 +36,8 @@
 #include "generated_kernels/PackInfoVecDoublePrecision.h"
 #include "generated_kernels/PackInfoVecSinglePrecision.h"
 
-#ifdef __AVX2__
+// Select the kernels built by CMake, even when toolchain flags enable AVX2.
+#ifdef ESPRESSO_BUILD_WITH_AVX_KERNELS
 #include "generated_kernels/CollideSweepDoublePrecisionLeesEdwardsAVX.h"
 #include "generated_kernels/CollideSweepDoublePrecisionThermalizedAVX.h"
 #include "generated_kernels/CollideSweepSinglePrecisionLeesEdwardsAVX.h"
@@ -58,7 +59,7 @@ namespace detail {
 using lbmpy::Arch;
 
 template <typename FT = double, Arch AT = Arch::CPU> struct KernelTrait {
-#ifdef __AVX2__
+#ifdef ESPRESSO_BUILD_WITH_AVX_KERNELS
   using CollisionModelThermalized =
       pystencils::CollideSweepDoublePrecisionThermalizedAVX;
   using CollisionModelLeesEdwards =
@@ -81,7 +82,7 @@ template <typename FT = double, Arch AT = Arch::CPU> struct KernelTrait {
 };
 
 template <> struct KernelTrait<float, Arch::CPU> {
-#ifdef __AVX2__
+#ifdef ESPRESSO_BUILD_WITH_AVX_KERNELS
   using CollisionModelThermalized =
       pystencils::CollideSweepSinglePrecisionThermalizedAVX;
   using CollisionModelLeesEdwards =

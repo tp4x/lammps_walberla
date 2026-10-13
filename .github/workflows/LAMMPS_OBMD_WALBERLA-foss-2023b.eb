@@ -84,6 +84,8 @@ general_packages = [
     'RIGID',
     'EXTRA-DUMP',
     'EXTRA-MOLECULE',
+    # EasyBuild also runs examples/msst/in.msst for accelerator sanity checks.
+    'SHOCK',
     'OBMD',
     'MDLBM'
 ]
@@ -109,7 +111,6 @@ configopts = (
 # remove example colloid because COLLOID package is not enabled
 # remove example dipole because DIPOLE package is not enabled
 # remove example hugoniostat because EXTRA-PAIR package is not enabled
-# removing example msst bacause SHOCK package is not enabled
 # removing example pour because GRANULAR package is not enabled
 # removing example voronoi beacuse VORONOI package is not enabled
 
