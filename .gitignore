@@ -1,2 +1,7 @@
 *.zip
 instr.txt
+c*.sh
+*.log
+lammps/build*
+test*.sh
+Testing
