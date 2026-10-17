@@ -70,7 +70,7 @@ if ARCH == 'x86_64':
 # which is claimed to be faster in pure MPI calculations
 # configopts  = "-DKokkos_ENABLE_SERIAL=yes "
 
-parallel = 8
+#parallel = 8
 
 
 
@@ -93,6 +93,7 @@ general_packages = [
 configopts = (
     '-DBUILD_MPI=ON '
     '-DBUILD_SHARED_LIBS=ON '
+    '-DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" '
 )
 # Excluded packages due to requiring additional (non-trivial) deps
 # - ADIOS
