@@ -27,6 +27,8 @@ parser.add_argument("-w", "--wheeldir", required=False,
                     help="path to a directory where the created wheel will be stored")
 parser.add_argument("-v", "--versionfile", required=True,
                     help="path to the LAMMPS version.h source file")
+parser.add_argument("-i", "--installdir", required=False,
+                    help="install the wheel into this site-packages directory")
 
 args = parser.parse_args()
 
@@ -137,12 +139,29 @@ if args.noinstall:
 # must be uninstalled manually. We must not ignore this and drop
 # back to install into a (forced) user folder.
 
+# EasyBuild supplies an explicit destination. Never fall back to a system or
+# user installation when this destination was requested.
+if args.installdir:
+  install_dir = os.path.abspath(args.installdir)
+  wheel_path = os.path.join(args.wheeldir or olddir, wheel)
+  print("Installing wheel into " + install_dir)
+  try:
+    txt = subprocess.check_output(
+      [sys.executable, '-m', 'pip', 'install', '--no-deps',
+       '--upgrade', '--target', install_dir, wheel_path],
+      stderr=subprocess.STDOUT, shell=False)
+    print(txt.decode('UTF-8'))
+  except subprocess.CalledProcessError as err:
+    sys.exit(err.output.decode('UTF-8'))
+  sys.exit(0)
+
 if "VIRTUAL_ENV" in os.environ:
   print("Installing wheel into virtual environment")
   py_exe = 'python'
 else:
   print("Installing wheel into system site-packages folder")
   py_exe = sys.executable
+
 
 try:
   txt = subprocess.check_output([py_exe, '-m', 'pip', 'install', '--force-reinstall', wheel], stderr=subprocess.STDOUT, shell=False)
