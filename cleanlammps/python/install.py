@@ -27,8 +27,8 @@ parser.add_argument("-w", "--wheeldir", required=False,
                     help="path to a directory where the created wheel will be stored")
 parser.add_argument("-v", "--versionfile", required=True,
                     help="path to the LAMMPS version.h source file")
-parser.add_argument("-f", "--force", action="store_true", required=False, default=False,
-                    help="force installation of LAMMPS Python package")
+parser.add_argument("-i", "--installdir", required=False,
+                    help="install the wheel into this site-packages directory")
 
 args = parser.parse_args()
 
@@ -87,10 +87,8 @@ for wheel in glob.glob('lammps-*.whl'):
   print("deleting " + wheel)
   os.remove(wheel)
 
-# copy python tree to build folder. leave out wheels and build folders that may be
-# left over in the python folder, so that only the newly built wheel is installed
-builddir = shutil.copytree(pythondir, os.path.join(olddir, 'build-python'),
-                           ignore=shutil.ignore_patterns('*.whl', 'buildwheel', 'build-python'))
+# copy python tree to build folder
+builddir = shutil.copytree(pythondir, os.path.join(olddir, 'build-python'))
 os.chdir(builddir)
 
 # copy shared object to the current folder so that
@@ -112,8 +110,6 @@ except subprocess.CalledProcessError as err:
 os.system(sys.executable + ' makewheel.py')
 
 # copy wheel to final location
-if not glob.glob('lammps-*.whl'):
-  sys.exit("Failed to build the binary wheel for the LAMMPS python module")
 for wheel in glob.glob('lammps-*.whl'):
   if args.wheeldir:
     shutil.copy(wheel, args.wheeldir)
@@ -143,6 +139,22 @@ if args.noinstall:
 # must be uninstalled manually. We must not ignore this and drop
 # back to install into a (forced) user folder.
 
+# EasyBuild supplies an explicit destination. Never fall back to a system or
+# user installation when this destination was requested.
+if args.installdir:
+  install_dir = os.path.abspath(args.installdir)
+  wheel_path = os.path.join(args.wheeldir or olddir, wheel)
+  print("Installing wheel into " + install_dir)
+  try:
+    txt = subprocess.check_output(
+      [sys.executable, '-m', 'pip', 'install', '--no-deps',
+       '--upgrade', '--target', install_dir, wheel_path],
+      stderr=subprocess.STDOUT, shell=False)
+    print(txt.decode('UTF-8'))
+  except subprocess.CalledProcessError as err:
+    sys.exit(err.output.decode('UTF-8'))
+  sys.exit(0)
+
 if "VIRTUAL_ENV" in os.environ:
   print("Installing wheel into virtual environment")
   py_exe = 'python'
@@ -150,23 +162,18 @@ else:
   print("Installing wheel into system site-packages folder")
   py_exe = sys.executable
 
+
 try:
-  if args.force:
-    txt = subprocess.check_output([py_exe, '-m', 'pip', 'install', '--force-reinstall', '--break-system-packages', wheel], stderr=subprocess.STDOUT, shell=False)
-  else:
-    txt = subprocess.check_output([py_exe, '-m', 'pip', 'install', '--force-reinstall', wheel], stderr=subprocess.STDOUT, shell=False)
+  txt = subprocess.check_output([py_exe, '-m', 'pip', 'install', '--force-reinstall', wheel], stderr=subprocess.STDOUT, shell=False)
   print(txt.decode('UTF-8'))
   sys.exit(0)
 except subprocess.CalledProcessError as err:
   errmsg = err.output.decode('UTF-8')
-  if errmsg.find("distutils installed") >= 0:
+  if errmsg.find("distutils installed"):
     sys.exit(errmsg + "You need to uninstall the LAMMPS python module manually first.\n")
 try:
   print('Installing wheel into system site-packages folder failed. Trying user folder now')
-  if args.force:
-    txt = subprocess.check_output([sys.executable, '-m', 'pip', 'install', '--user', '--force-reinstall', '--break-system-packages', wheel], stderr=subprocess.STDOUT, shell=False)
-  else:
-    txt = subprocess.check_output([sys.executable, '-m', 'pip', 'install', '--user', '--force-reinstall', wheel], stderr=subprocess.STDOUT, shell=False)
+  txt = subprocess.check_output([sys.executable, '-m', 'pip', 'install', '--user', '--force-reinstall', wheel], stderr=subprocess.STDOUT, shell=False)
   print(txt.decode('UTF-8'))
 except:
   sys.exit('Failed to install wheel ' + wheel)
