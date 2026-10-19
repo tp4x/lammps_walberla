@@ -23,8 +23,8 @@ sys.real_prefix = sys.prefix
 sys.prefix = base
 
 # update pip and install all requirements to build the wheel
-os.system('python -m pip install --upgrade pip')
-os.system('python -m pip install --upgrade -r wheel_requirements.txt')
+os.system('python -m pip install pip')
+os.system('python -m pip install -r wheel_requirements.txt')
 
 print("Building new binary wheel")
 os.system('python -m build -n --wheel -o .')
