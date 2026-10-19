@@ -1,4 +1,4 @@
 pip
-build
+build<1.4
 wheel
 setuptools
