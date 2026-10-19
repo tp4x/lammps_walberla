@@ -1,0 +1,31 @@
+module purge
+source /cvmfs/software.eessi.io/versions/2023.06/init/bash
+
+export EESSI_USER_INSTALL="$HOME/eessi-lammps-test"
+
+module load EESSI-extend/2023.06-easybuild
+
+LAMMPS_RECIPE="$PWD/.github/workflows/LAMMPS.eb"
+
+LAMMPS_COMMIT=$(git rev-parse HEAD)
+
+LAMMPS_TEST_DIR="$PWD/lammps/build-eb/${LAMMPS_COMMIT}-$(date +%Y%m%d-%H%M%S)"
+
+
+mkdir -p "$LAMMPS_TEST_DIR/sources" "$LAMMPS_TEST_DIR/build"
+
+git archive \
+  --format=tar.gz \
+  --prefix="source/" \
+  --output="$LAMMPS_TEST_DIR/sources/${LAMMPS_COMMIT}.tar.gz" \
+  HEAD
+
+
+set -o pipefail
+
+eb "$LAMMPS_RECIPE" \
+  --software-commit "$LAMMPS_COMMIT" \
+  --sourcepath "$LAMMPS_TEST_DIR/sources" \
+  --buildpath "$LAMMPS_TEST_DIR/build" \
+  --parallel=8 \
+  2>&1 | tee "$LAMMPS_TEST_DIR/easybuild-console.log"

@@ -21,7 +21,7 @@ toolchainopts = {'openmp': True, 'usempi': True}
  # 'https://github.com/lammps/lammps/archive/'
 source_urls = ['https://github.com/tp4x/test_coupling/archive']
 sources = ['%(version)s.tar.gz']
-start_dir = 'lammps'
+start_dir = 'cleanlammps'
 # handle that it is in the subdir called code maybe just add a pre_install, pre_configure, ... commands
 
 builddependencies = [
