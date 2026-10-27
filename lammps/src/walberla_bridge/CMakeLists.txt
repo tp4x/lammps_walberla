@@ -118,8 +118,12 @@ target_link_libraries(
   INTERFACE espresso::cuda_flags
             $<$<BOOL:${ESPRESSO_BUILD_WITH_WALBERLA_AVX}>:espresso::avx_flags>)
 
-add_library(espresso_walberla SHARED)
-add_library(espresso_walberla_codegen SHARED)
+#add_library(espresso_walberla SHARED)
+#add_library(espresso_walberla_codegen SHARED)
+
+add_library(espresso_walberla)
+add_library(espresso_walberla_codegen)
+
 add_library(espresso::walberla ALIAS espresso_walberla)
 add_library(espresso::walberla_codegen ALIAS espresso_walberla_codegen)
 

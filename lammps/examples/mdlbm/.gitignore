@@ -1,0 +1,9 @@
+*.txt
+in.*
+*.out
+*.lammps
+*.err
+*.lammpstrj
+gprof*
+perf*
+vtk*

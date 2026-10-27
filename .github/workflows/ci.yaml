@@ -1,10 +1,11 @@
 name: Compile LAMMPS
 
 on:
-  push:
-    paths:
-      - '.github/**'
-      - 'lammps/**'
+  #push:
+  workflow_dispatch:
+    #paths:
+    #  - '.github/**'
+    #  - 'lammps/**'
 jobs:
   build:
     runs-on: ${{ matrix.os }}

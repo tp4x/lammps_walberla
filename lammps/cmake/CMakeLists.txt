@@ -674,7 +674,7 @@ install(TARGETS espresso_utils
 
 # Keep the bridge's own LAMMPS_Targets export and BUILD/INSTALL_INTERFACE
 # changes in src/walberla_bridge/CMakeLists.txt.
-target_link_libraries(lammps PRIVATE espresso::walberla)
+target_link_libraries(lammps PRIVATE espresso::walberla espresso_walberla_codegen)
 target_include_directories(lammps PRIVATE
   "${walberla_SOURCE_DIR}/src"
   "${walberla_BINARY_DIR}/src"
