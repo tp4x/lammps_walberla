@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 
 # Usage:
 # ./run.sh simulation_name shear
@@ -27,6 +27,21 @@ export FLOW_MODE
 BASE_DIR=$(pwd)
 RUN_DIR="${BASE_DIR}/runs/${RUN_NAME}"
 
+# mpiP is prebuilt in the home directory. Override MPIP_LIB if you have
+# another build of libmpiP.so for the MPI installation used by LAMMPS.
+MPIP_LIB=${MPIP_LIB:-"$HOME/test_vtune/.mpip-build/libmpiP.so"}
+if [ ! -f "$MPIP_LIB" ]; then
+  echo "Error: mpiP library not found: $MPIP_LIB" >&2
+  exit 1
+fi
+
+source "$BASE_DIR/loadmodules.sh"
+
+# Keep mpiP on the same MPI library as the loaded mpirun. The prebuilt
+# profiling library also needs binutils and libunwind at run time.
+mpi_lib_dir="$(dirname "$(dirname "$(command -v mpirun)")")/lib"
+export LD_LIBRARY_PATH="$mpi_lib_dir:/apps/all/binutils/2.40-GCCcore-13.2.0/lib64:/apps/all/libunwind/1.6.2-GCCcore-13.2.0/lib:${LD_LIBRARY_PATH:-}"
+
 if [ -d "$RUN_DIR" ]; then
   echo "Error: run folder already exists: $RUN_DIR"
   echo "Choose another name, or delete/rename the old folder."
@@ -53,26 +68,24 @@ cp *.data "$RUN_DIR/" 2>/dev/null || true
 # Copy case-specific postprocessing files
 # ============================================================
 
-mkdir -p "$RUN_DIR/postprocessing"
-
-if [ "$FLOW_MODE" = "shear" ]; then
+if [ ! -d "$BASE_DIR/postprocessing" ]; then
+    echo "No postprocessing directory found; continuing without postprocessing scripts."
+elif [ "$FLOW_MODE" = "shear" ]; then
 
     echo "Copying shear postprocessing files..."
 
-    cp postprocessing/plot_density_profile.py \
-       "$RUN_DIR/postprocessing/"
-
-    cp postprocessing/plot_velocity_profile.py \
-       "$RUN_DIR/postprocessing/"
-
-    cp postprocessing/post_run_shear.sh \
-       "$RUN_DIR/postprocessing/"
+    for file in plot_density_profile.py plot_velocity_profile.py post_run_shear.sh; do
+        if [ -f "$BASE_DIR/postprocessing/$file" ]; then
+            mkdir -p "$RUN_DIR/postprocessing"
+            cp "$BASE_DIR/postprocessing/$file" "$RUN_DIR/postprocessing/"
+        fi
+    done
 
 elif [ "$FLOW_MODE" = "US" ]; then
 
     echo "Copying US postprocessing files..."
 
-    for file in postprocessing/*; do
+    for file in "$BASE_DIR"/postprocessing/*; do
 
         # Skip directories such as:
         # data/, density_bin/, density_time/, sound_speed/
@@ -87,6 +100,7 @@ elif [ "$FLOW_MODE" = "US" ]; then
                 ;;
         esac
 
+        mkdir -p "$RUN_DIR/postprocessing"
         cp "$file" "$RUN_DIR/postprocessing/"
 
     done
@@ -99,11 +113,27 @@ fi
 # ============================================================
 
 ncpu=24
-source="${BASE_DIR}/../../lammps/build/lmp_mpi"
+source="${BASE_DIR}/../../build_mpip/lmp_mpi"
+if [ ! -x "$source" ]; then
+  echo "Error: LAMMPS executable not found: $source" >&2
+  exit 1
+fi
 
 cd "$RUN_DIR"
 
-mpirun --oversubscribe -np ${ncpu} ${source} \
+report_dir="$RUN_DIR/mpip-results"
+mkdir -p "$report_dir"
+echo "mpiP report directory: $report_dir"
+
+# Use shared memory for ranks on one node. TCP remains available if the
+# allocation spans nodes; this avoids the inaccessible mlx5/UCX devices.
+# Disable vader's CMA mechanism because cross-process reads fail with EPERM
+# in this environment ("Read -1, expected ... errno = 1").
+# Preload mpiP in the MPI ranks only; mpiP writes its report at MPI_Finalize.
+mpirun --mca pml ob1 --mca btl self,vader,tcp \
+  --mca btl_vader_single_copy_mechanism none -np "$ncpu" env \
+  LD_PRELOAD="$MPIP_LIB" MPIP="-f $report_dir -k 2" \
+  "$source" \
   -in in.simulation \
   -l log.lammps 2>&1 | tee debug.out
 

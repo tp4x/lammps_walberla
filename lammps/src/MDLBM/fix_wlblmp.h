@@ -70,6 +70,7 @@ std::vector<double> compute_md_stress_region(
   double dx, lbm_kbt, lbm_viscosity, lbm_density;
 
   std::string flow_mode;
+  bool vtk_output = true;
 
   Utils::Vector3i CSL_lo, CSL_hi, CSR_lo, CSR_hi;
   Utils::Vector3i intL_lo, intL_hi, intR_lo, intR_hi;

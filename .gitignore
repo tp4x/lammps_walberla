@@ -5,3 +5,13 @@ c*.sh
 lammps/build*
 test*.sh
 Testing
+
+
+lammps/examples/mdlbm/runs/
+
+scaling_mar2026/main/__pycache__
+scaling_mar2026/main/box (Copy).yaml
+
+scaling_mar2026/main/dpd.data
+scaling_mar2026/main/dpd_8map_obmd_shifted.data
+

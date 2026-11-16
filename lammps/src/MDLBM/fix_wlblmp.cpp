@@ -218,6 +218,7 @@ mdR_hi = pos_to_cell_hi(Vector3d{
     std::cout << "WLBLMP flow mode = "
               << flow_mode << std::endl;
 
+if (vtk_output) {
 std::unordered_map<std::string, double> const velocity_units = {
     {"velocity", 1.0}
 };
@@ -249,6 +250,7 @@ lb->create_vtk(
     "density",
     "vtk_out",
     "step");
+}
 
   
   dynamic_group_allow = 1;
@@ -379,10 +381,10 @@ void FixWLBLMP::post_force(int vflag)
 
   const bigint step = update->ntimestep;
 
-  const bool write_vtk =
+  const bool write_vtk = vtk_output && (
       (step == 0) ||
       (step <= 20 * nevery && step % nevery == 0) ||
-      (step >  20 * nevery && step % (50 * nevery) == 0);
+      (step >  20 * nevery && step % (50 * nevery) == 0));
 
   if (step % (nevery) == 0)
   {
@@ -472,6 +474,17 @@ else if (strcmp(arg[iarg], "mode") == 0) {
             FLERR,
             "Fix wlblmp mode must be 'shear', 'US', or 'EQ'"
         );
+
+    iarg += 2;
+}
+
+else if (strcmp(arg[iarg], "vtk") == 0) {
+    if (iarg + 1 >= narg)
+        error->all(FLERR, "Missing vtk value in fix wlblmp (use yes or no)");
+
+    if (strcmp(arg[iarg + 1], "yes") == 0) vtk_output = true;
+    else if (strcmp(arg[iarg + 1], "no") == 0) vtk_output = false;
+    else error->all(FLERR, "Fix wlblmp vtk must be yes or no");
 
     iarg += 2;
 }

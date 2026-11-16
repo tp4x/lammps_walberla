@@ -130,6 +130,7 @@ if flow_mode not in ("shear", "US", "EQ"):
 
 print("FLOW_MODE =", flow_mode)
 
+vtk_output = "no"
 # -------------------------------------------------------- #
 # Coupling mode from shell:
 #   COUPLING_MODE=coupled
@@ -228,7 +229,7 @@ fix             2 all obmd 1 1 {seed} {dpxx} {freq} {alpha} {tau} {nbuf} &
                 rightI rightI &
                 leftMDS leftMDS &
                 rightMDS rightMDS &
-                mode {flow_mode}''' if coupling_mode == "coupled" else f'''fix             3 all wlblmp/nocoup {nmd} {lbm_kbt} {lbm_visc} {lbm_den} {lbm_seed} {lbm_dx} &
+                mode {flow_mode} vtk {vtk_output}''' if coupling_mode == "coupled" else f'''fix             3 all wlblmp/nocoup {nmd} {lbm_kbt} {lbm_visc} {lbm_den} {lbm_seed} {lbm_dx} &
                 leftI leftI &
                 rightI rightI &
                 leftMDS leftMDS &

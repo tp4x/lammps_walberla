@@ -6,9 +6,7 @@ This example demonstrates the coupled LAMMPS–waLBerla MD–LBM setup for a she
 
 - input.py: generates the LAMMPS input file
 - run.sh: launches the simulation
-- postprocessing/plot_velocity_profile.py: plots MD–LBM velocity profile
-- postprocessing/plot_density_profile.py: plots MD–LBM density profile
-- postprocessing/nvelprof.py: helper script for MD velocity profile processing
+- postprocessing/: optional case-specific analysis scripts, when present
 
 ## Main generated outputs
 
@@ -19,3 +17,16 @@ This example demonstrates the coupled LAMMPS–waLBerla MD–LBM setup for a she
 - vtk_out/density
 
 Generated outputs are not committed to the repository.
+
+## MPI profiling
+
+Run `./run.sh <run_name> <shear|US|EQ>` to profile the simulation with mpiP.
+The MPI callsite report is written to `runs/<run_name>/mpip-results/`, and
+the combined console output is in `runs/<run_name>/debug.out`. The script uses
+the prebuilt mpiP library at `~/test_vtune/.mpip-build/libmpiP.so`; set
+`MPIP_LIB=/path/to/libmpiP.so` to use another mpiP build.
+
+For coupled runs, `fix wlblmp` accepts the optional `vtk yes|no` keyword.
+It defaults to `yes`. To omit VTK files during profiling, run
+`VTK_OUTPUT=no ./run.sh <run_name> <shear|US|EQ>`; `input.py` adds `vtk no`
+to the generated fix command.
