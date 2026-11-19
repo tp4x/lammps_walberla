@@ -43,6 +43,7 @@ class FixWLBLMP : public Fix {
   void setup(int) override;
   void post_force(int) override;
   void end_of_step() override;
+  int modify_param(int, char **) override;
 std::vector<double> compute_md_stress_region(
     double xlo_region, double xhi_region,
     double ylo_region, double yhi_region,
@@ -70,6 +71,9 @@ std::vector<double> compute_md_stress_region(
   double dx, lbm_kbt, lbm_viscosity, lbm_density;
 
   std::string flow_mode;
+  double rho_md_ref = 3.0; // MD mass density, not particle number density
+  double us_amplitude_md = 0.0, us_frequency_md = 0.0, shear_velocity_md = 0.0;
+  bool us_configured = false, shear_configured = false;
   bool vtk_output = true;
 
   Utils::Vector3i CSL_lo, CSL_hi, CSR_lo, CSR_hi;

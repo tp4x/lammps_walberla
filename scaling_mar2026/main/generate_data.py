@@ -13,7 +13,7 @@ from random import Random
 import parameters as p
 
 
-def write_data(data_file=None, seed=None):
+def write_data(data_file=None, seed=12345):
     """Generate an atomic-style data file; seed allows reproducible positions."""
     path = Path(p.data_file if data_file is None else data_file)
     rng = Random(seed)

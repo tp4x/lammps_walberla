@@ -76,6 +76,7 @@ class FixObmdMerged : public Fix {
   double tau, alpha, buffer_size, shear_size, nbuf;
   double pxx, pxy, pxz, dpxx, freq;
   
+ double pressure_ref = 189.0; // compatibility default, overridable from input
  int coupled; 
   double mol_len;
 

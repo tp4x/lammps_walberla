@@ -5,7 +5,6 @@ remaining geometry from equations so changing a few values updates everything
 consistently.
 """
 
-from random import randint
 import math
 import os
 from pathlib import Path
@@ -27,13 +26,13 @@ if not all(math.isfinite(value) for value in (xlo, xhi, ylo, yhi, zlo, zhi)):
 if xhi <= xlo or yhi <= ylo or zhi <= zlo:
     raise ValueError("Each simulation box upper bound must exceed its lower bound.")
 
-Nx_md = 60
 Ny = 20
-Nz = 20
 Nx_cont = 9
 
 offset = 0.0
 MDS_gap = 0.0
+
+flow_mode = os.environ.get("FLOW_MODE", "EQ")
 
 # ---------------------------------------------------------------------------
 # Derived geometry
@@ -43,7 +42,11 @@ x_cont = Nx_cont * lbm_dx
 Lx_md = xhi - xlo - 2.0 * x_cont
 if Lx_md <= 0.0:
     raise ValueError("Simulation box must leave room for a positive MD length.")
-buffer_size = 0.15 * Lx_md
+# Whole-cell slabs keep the one-cell interface disjoint from its control surface.
+buffer_cells = max(1, round(0.15 * Lx_md / lbm_dx))
+buffer_size = buffer_cells * lbm_dx
+if 2.0 * (buffer_size + 2.0 * lbm_dx + MDS_gap) >= Lx_md:
+    raise ValueError("MD domain is too short for buffers and sampling slabs.")
 interface_size = lbm_dx
 MDS_size = 2.0 * lbm_dx
 
@@ -94,7 +97,8 @@ rightMDS_xlo = rightMDS_xhi - MDS_size
 # Model details
 # ---------------------------------------------------------------------------
 
-rho = 3
+rho = 3  # particle number density; generator uses unit bead mass
+rho_md_ref = rho  # mass density for unit-mass DPD beads
 rc = 1.0
 gamma_dpd = 4.5
 seed_dpd = 12345
@@ -115,7 +119,19 @@ dpxx = 0.0
 freq = 0.0
 alpha = 0.7
 
-dt = 0.001464
+# Match p_LB = rho_LB/3 to the MD reference pressure used by OBMD.
+# stress_to_lbu = (rho_LB/rho_MD) * (nmd*dt/dx)**2.
+# With dx=1, the old nmd=28 imposed p_MD=595 instead of 189.
+# Approximate DPD EOS; replace with a measured homogeneous-equilibrium
+# pressure for quantitative work. None selects the EOS estimate automatically.
+pressure_md_measured = None
+dpd_eos_alpha = 0.101 * rc**4
+pressure_md_eos = rho * temp + dpd_eos_alpha * aij * rho**2
+pressure_md_ref = pressure_md_eos if pressure_md_measured is None else pressure_md_measured
+if not math.isfinite(pressure_md_ref) or pressure_md_ref <= 0:
+    raise ValueError("Reference MD pressure must be positive and finite")
+nmd = 50
+dt = lbm_dx / (nmd * math.sqrt(3.0 * pressure_md_ref / rho_md_ref))
 
 tau = 5 * dt
 nbuf = int(buffer_size/Lx_md * alpha * NDPD) 
@@ -138,14 +154,47 @@ maxattempt = 1
 # LBM settings
 # ---------------------------------------------------------------------------
 lbm_kbt = 0.0
-lbm_visc = 0.166
+# Supply measured MD kinematic viscosity to match transport automatically.
+# None preserves the previous lattice viscosity (not a calibrated DPD value).
+viscosity_md_measured = None
+lbm_visc = 0.166 if viscosity_md_measured is None else viscosity_md_measured * (nmd * dt) / lbm_dx**2
 lbm_den = 1.0
 lbm_seed = 1
 lbm_tau = 0.5 + 3.0 * lbm_visc
-nmd = 28
 vtk_output = "no"
 
-flow_mode = os.environ.get("FLOW_MODE", "shear")
+# Only the controls for flow_mode are active; EQ has no driving.
+# Driving controls in MD (LJ) units. Frequency is cycles/time, NOT radians/time.
+ultrasound_velocity_amplitude_md = 0.1
+ultrasound_frequency_md = 0.1
+# Optional linear travelling-wave pressure estimate; overrides velocity above.
+# This does not prescribe or guarantee the pressure in a reflecting cavity.
+ultrasound_pressure_amplitude_md = None
+shear_rate_md = 0.01  # du_y/dx; symmetric walls -U,+U
+
+lbm_dt_md = nmd * dt
+sound_speed_lbm_md = lbm_dx / (math.sqrt(3.0) * lbm_dt_md)
+sound_speed_dpd_eos = math.sqrt((temp + 2 * dpd_eos_alpha * aij * rho))
+if flow_mode == "US" and ultrasound_pressure_amplitude_md is not None:
+    ultrasound_velocity_amplitude_md = ultrasound_pressure_amplitude_md / (rho_md_ref * sound_speed_lbm_md)
+# Wall planes are the first and last lattice nodes, separated by Lx-dx.
+shear_velocity_md = 0.5 * shear_rate_md * (xhi - xlo - lbm_dx) if flow_mode == "shear" else 0.0
+pressure_to_lbu = (lbm_den / rho_md_ref) * (lbm_dt_md / lbm_dx)**2
+if not math.isfinite(lbm_visc) or lbm_visc <= 0:
+    raise ValueError("LB viscosity must be positive and finite")
+if flow_mode == "US":
+    for name, value in (("US amplitude", ultrasound_velocity_amplitude_md),
+                        ("US frequency", ultrasound_frequency_md)):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    if ultrasound_frequency_md * lbm_dt_md >= 0.5:
+        raise ValueError("Ultrasound frequency exceeds the LB Nyquist limit")
+elif flow_mode == "shear" and not math.isfinite(shear_rate_md):
+    raise ValueError("Shear rate must be finite")
+for length in (xhi-xlo, yhi-ylo, zhi-zlo):
+    if not math.isclose(length/lbm_dx, round(length/lbm_dx), abs_tol=1e-10):
+        raise ValueError("All box dimensions must contain an integer number of LB cells")
+
 if flow_mode not in ("shear", "US", "EQ"):
     raise ValueError(
         f"Invalid FLOW_MODE='{flow_mode}'. Use 'shear', 'US', or 'EQ'."
@@ -169,7 +218,7 @@ else:
 # ---------------------------------------------------------------------------
 skin = 0.4
 
-steps = 1000
+steps = 5000
 out = 100
 out_traj = 2000
 

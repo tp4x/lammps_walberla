@@ -42,6 +42,7 @@
 #include <sstream>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <mpi.h>
 
 #if defined(__CUDACC__)
@@ -332,6 +333,7 @@ protected:
   bool m_has_boundaries{false};
   uint64_t m_us_step{0}; // counts LBM steps for ultrasound piston phase
   std::string m_flow_mode{};
+  double m_us_amplitude{0.05}, m_us_frequency{1.0 / 24.0}, m_shear_velocity{0.04};
 
   /**
    * @brief Full communicator.
@@ -720,7 +722,7 @@ void integrate_push_scheme() {
 
   integrate_stream(blocks);
 
-  const double U_lbu = 0.04;
+  const double U_lbu = m_shear_velocity;
 
 
   // ============================================================
@@ -764,8 +766,8 @@ void integrate_push_scheme() {
 
 
     // Ultrasound parameters
-    const double A_us = 0.05;
-    const double f_us = 1.0 / 24.0;
+    const double A_us = m_us_amplitude;
+    const double f_us = m_us_frequency;
 
     const double ux_us =
         A_us *
@@ -858,6 +860,17 @@ protected:
   }
 
 public:
+
+void set_flow_parameters(double amplitude, double frequency, double shear) override
+{
+  if (!std::isfinite(amplitude) || amplitude < 0.0 ||
+      !std::isfinite(frequency) || frequency < 0.0 || frequency >= 0.5 ||
+      !std::isfinite(shear))
+    throw std::runtime_error("Invalid flow parameters: amplitude >= 0, 0 <= frequency < 0.5 cycles/LB step required");
+  m_us_amplitude = amplitude;
+  m_us_frequency = frequency;
+  m_shear_velocity = shear;
+}
 
 void set_flow_mode(std::string const &mode) override
 {
@@ -1047,6 +1060,45 @@ void integrate() override
 
   [[nodiscard]] double get_density() const noexcept override {
     return numeric_cast<double>(m_density);
+  }
+
+  void get_local_x_profile(
+      std::vector<double> &rho_sum, std::vector<double> &ux_sum,
+      std::vector<double> &uy_sum, std::vector<double> &uz_sum,
+      std::vector<std::int64_t> &count) const override {
+    auto const &lattice = get_lattice();
+    const auto nx = static_cast<std::size_t>(lattice.get_grid_dimensions()[0]);
+    rho_sum.assign(nx, 0.0);
+    ux_sum.assign(nx, 0.0);
+    uy_sum.assign(nx, 0.0);
+    uz_sum.assign(nx, 0.0);
+    count.assign(nx, 0);
+
+    // The old node-by-node profile searched all global nodes on every rank,
+    // then searched local blocks separately for ownership, density and velocity.
+    // Walk each owned block once and reuse its field pointers instead.
+    for (auto &block : *lattice.get_blocks()) {
+      auto const offset = lattice.get_block_corner(block, true);
+      auto pdf = block.template uncheckedFastGetData<PdfField>(m_pdf_field_id);
+      auto velocity = block.template uncheckedFastGetData<VectorField>(
+          m_velocity_field_id);
+      for (cell_idx_t x = 0; x < cell_idx_c(pdf->xSize()); ++x) {
+        const auto ix = static_cast<std::size_t>(offset[0] + x);
+        for (cell_idx_t y = 0; y < cell_idx_c(pdf->ySize()); ++y) {
+          for (cell_idx_t z = 0; z < cell_idx_c(pdf->zSize()); ++z) {
+            const Cell cell(x, y, z);
+            const double rho = double_c(lbm::accessor::Density::get(pdf, cell));
+            if (!std::isfinite(rho)) continue;
+            const auto vel = to_vector3d(lbm::accessor::Vector::get(velocity, cell));
+            rho_sum[ix] += rho;
+            ux_sum[ix] += vel[0];
+            uy_sum[ix] += vel[1];
+            uz_sum[ix] += vel[2];
+            ++count[ix];
+          }
+        }
+      }
+    }
   }
 
   // Velocity
@@ -1559,6 +1611,19 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
 
   if constexpr (std::is_same_v<FloatType, double>) {
     static constexpr int N_STRESS = 6;
+    // *** multixscale: enable the experimental characteristic interface only
+    // during ultrasound, so both cases can share the same unforced preparation.
+    const char *md_sound_speed = std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU");
+    const bool acoustic = md_sound_speed && m_flow_mode == "US";
+    double c_md = 0.0;
+    if (acoustic) {
+      char *end = nullptr;
+      c_md = std::strtod(md_sound_speed, &end);
+      if (end == md_sound_speed || *end || !std::isfinite(c_md) || c_md <= 0.0 ||
+          !std::getenv("MULTIXSCALE_POST_STREAM"))
+        throw std::runtime_error("Acoustic coupling requires a positive MD sound speed in lattice units and MULTIXSCALE_POST_STREAM");
+    }
+    std::array<double, 2> lb_state_sum{}; // density and x momentum on the measuring plane
 
     // Validate both cell regions.
     const int64_t nx_m = int64_t(measure_upper[0] - measure_lower[0]);
@@ -1586,7 +1651,9 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
 
     const int64_t globalNy = int64_t(get_lattice().get_grid_dimensions()[1]);
     const int64_t globalNz = int64_t(get_lattice().get_grid_dimensions()[2]);
-    const int useYZBoundaryEdges = 1;
+    // The MD-LBM interface is periodic in y/z, as configured by LatticeWalberla.
+    // Do not reconstruct additional wall populations at periodic edges.
+    const int useYZBoundaryEdges = 0;
 
     // -----------------------------------------------------------------------
     // LOOP 1 — Kernel 1 (MomentComputeSweep) on MEASURE cells.
@@ -1671,6 +1738,10 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
             lbm_stress_sum[3] += mom_field->get(lx, ly, lz, 7);
             lbm_stress_sum[4] += mom_field->get(lx, ly, lz, 8);
             lbm_stress_sum[5] += mom_field->get(lx, ly, lz, 9);
+            if (acoustic) {
+              lb_state_sum[0] += mom_field->get(lx, ly, lz, 0);
+              lb_state_sum[1] += mom_field->get(lx, ly, lz, 1);
+            }
             ++num_interface_cells;
           }
         }
@@ -1692,6 +1763,9 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
                     1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
       num_interface_cells = global_count;
     }
+
+    if (acoustic)
+      MPI_Allreduce(MPI_IN_PLACE, lb_state_sum.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
     if (num_interface_cells > 0) {
 const double inv_n = 1.0 / static_cast<double>(num_interface_cells);
@@ -1724,14 +1798,38 @@ const double p_lbm =
 const double p_md =
     (md_pxx_full + md_pyy_full + md_pzz_full) / 3.0;
 
-const double md_pxx_corr = p_lbm + (md_pxx_full - p_md);
-const double md_pyy_corr = p_lbm + (md_pyy_full - p_md);
-const double md_pzz_corr = p_lbm + (md_pzz_full - p_md);
+// multixscale: exchange independently measured momentum fluxes, including isotropic pressure.
+// Replacing the MD trace by the LB trace removes all MD pressure feedback.
+const double md_pxx_corr = md_pxx_full;
+const double md_pyy_corr = md_pyy_full;
+const double md_pzz_corr = md_pzz_full;
 const double md_pxy_corr = md_pxy_full;
 const double md_pxz_corr = md_pxz_full;
 const double md_pyz_corr = md_pyz_full;
 
-const double m4_target = 0.5 * (lbm_pxx_measured + md_pxx_corr);
+double m4_target = 0.5 * (lbm_pxx_measured + md_pxx_corr);
+double acoustic_ux = 0.0;
+if (acoustic) {
+  // *** multixscale: preserve the outgoing acoustic characteristics, with
+  // left and right defined in increasing global x. At low Mach number Pxx
+  // is the normal pressure to first order in the acoustic perturbation.
+  const double rho_lb = lb_state_sum[0] * inv_n;
+  const double rho_md = md_rho_momentum[0];
+  if (!std::isfinite(rho_lb) || rho_lb <= 0.0 ||
+      !std::isfinite(rho_md) || rho_md <= 0.0)
+    throw std::runtime_error("Acoustic coupling requires positive sampled densities");
+  const double u_lb = lb_state_sum[1] / lb_state_sum[0];
+  const double u_md = md_rho_momentum[1] / rho_md;
+  const double z_lb = rho_lb / std::sqrt(3.0);
+  const double z_md = rho_md * c_md;
+  const double from_left = boundaryFlag == 0
+      ? lbm_pxx_measured + z_lb * u_lb : md_pxx_corr + z_md * u_md;
+  const double from_right = boundaryFlag == 0
+      ? md_pxx_corr - z_md * u_md : lbm_pxx_measured - z_lb * u_lb;
+  const double z_left = boundaryFlag == 0 ? z_lb : z_md;
+  acoustic_ux = (from_left - from_right) / (z_lb + z_md);
+  m4_target = from_left - z_left * acoustic_ux;
+}
 const double m5_target = 0.5 * (lbm_pyy_measured + md_pyy_corr);
 const double m6_target = 0.5 * (lbm_pzz_measured + md_pzz_corr);
 
@@ -1819,12 +1917,20 @@ const double m17_target =
 
       // -----------------------------------------------------------------------
       // LOOP 2 — Kernel 2 (PdfReconstructionSweep) on APPLY cells.
-      //   Reads the pre-populated moment field (slots 4/7/8/10-18), computes
-      //   m0-m3/m5/m6/m9 from the apply cell's own PDFs, then solves for the
-      //   unknown incoming PDFs.
+      // multixscale: periodic y/z faces constrain Pi_xx, Pi_xy, Pi_xz,
+      // S_xxyy and S_xxzz with five reconstructed incoming PDFs.
       // -----------------------------------------------------------------------
       pystencils::PdfReconstructionSweepDoublePrecision k2(
           m_pdf_field_id, m_moments_field_id, boundaryFlag);
+
+      // Opt-in diagnostics only: do not constrain density or clip populations.
+      // Local mass changes are incoming flux, not a full-domain mass residual.
+      const bool diagnose_face = acoustic || std::getenv("LB_COUPLING_DIAGNOSTICS") != nullptr;
+      const bool post_stream = std::getenv("MULTIXSCALE_POST_STREAM") != nullptr;
+      std::array<double, 3> face_sums{}; // cells, mass before, mass after
+      double face_min_pdf = std::numeric_limits<double>::infinity();
+      double face_max_residual = 0.0;
+      double face_max_ux_error = 0.0;
 
       for (auto &block : *blocks) {
         auto const block_offset = lattice.get_block_corner(block, true);
@@ -1857,10 +1963,108 @@ const double m17_target =
               cell_idx_c(ap_max[0] - 1), cell_idx_c(ap_max[1] - 1),
               cell_idx_c(ap_max[2] - 1));
 
+          if (diagnose_face) {
+            for (int x = ap_min[0]; x < ap_max[0]; ++x)
+              for (int y = ap_min[1]; y < ap_max[1]; ++y)
+                for (int z = ap_min[2]; z < ap_max[2]; ++z) {
+                  const Cell cell(x - block_offset[0], y - block_offset[1],
+                                  z - block_offset[2]);
+                  const auto pop = lbm::accessor::Population::get(pdf_field, cell);
+                  face_sums[0] += 1.0;
+                  for (uint_t q = 0; q < Stencil::Size; ++q)
+                    face_sums[1] += double_c(pop[q]);
+                }
+          }
           k2.runOnCellInterval(blocks, applyCI, cell_idx_t{0}, &block,
                                globalNy, globalNz, useYZBoundaryEdges);
+          // *** multixscale: the stream sweep populated the velocity cache
+          // before the face was reconstructed. Refresh only the cache.
+          if (post_stream) {
+            auto velocity = block.template getData<VectorField>(m_velocity_field_id);
+            auto force = block.template getData<VectorField>(m_last_applied_force_field_id);
+            for (int x = ap_min[0]; x < ap_max[0]; ++x)
+              for (int y = ap_min[1]; y < ap_max[1]; ++y)
+                for (int z = ap_min[2]; z < ap_max[2]; ++z) {
+                  const Cell cell(x - block_offset[0], y - block_offset[1],
+                                  z - block_offset[2]);
+                  auto u = lbm::accessor::Velocity::get(pdf_field, force, cell);
+                  if (acoustic) {
+                    // *** multixscale: add an independent odd x moment using
+                    // the axial W/E pair (indices 3/4 in the generated ordering).
+                    // Opposite changes preserve density and all five targets.
+                    double density = 0.0;
+                    for (uint_t q = 0; q < Stencil::Size; ++q)
+                      density += pdf_field->get(cell.x(), cell.y(), cell.z(), q);
+                    const double exchange = 0.5 * density * (acoustic_ux - u[0]);
+                    pdf_field->get(cell.x(), cell.y(), cell.z(), 3) -= exchange;
+                    pdf_field->get(cell.x(), cell.y(), cell.z(), 4) += exchange;
+                    u = lbm::accessor::Velocity::get(pdf_field, force, cell);
+                    face_max_ux_error = std::max(face_max_ux_error, std::abs(u[0] - acoustic_ux));
+                  }
+                  lbm::accessor::Vector::set(velocity, u, cell);
+                }
+          }
+          if (diagnose_face) {
+            // Targets are no longer needed on these cells. Reuse the forward
+            // transform to measure achieved moments without touching PDFs.
+            k1.runOnCellInterval(blocks, applyCI, cell_idx_t{0}, &block);
+            auto achieved = block.template getData<field::GhostLayerField<double, 19>>(
+                m_moments_field_id);
+            for (int x = ap_min[0]; x < ap_max[0]; ++x)
+              for (int y = ap_min[1]; y < ap_max[1]; ++y)
+                for (int z = ap_min[2]; z < ap_max[2]; ++z) {
+                  const Cell cell(x - block_offset[0], y - block_offset[1],
+                                  z - block_offset[2]);
+                  const auto pop = lbm::accessor::Population::get(pdf_field, cell);
+                  for (uint_t q = 0; q < Stencil::Size; ++q) {
+                    const double value = double_c(pop[q]);
+                    face_sums[2] += value;
+                    face_min_pdf = std::isfinite(value)
+                        ? std::min(face_min_pdf, value)
+                        : -std::numeric_limits<double>::infinity();
+                  }
+                  const std::array<int, 5> rows{{4, 7, 8, 16, 17}};
+                  const std::array<double, 5> targets{{m4_target, m7_target, m8_target,
+                                                       m16_target, m17_target}};
+                  for (size_t q = 0; q < rows.size(); ++q) {
+                    const double residual = std::abs(achieved->get(
+                        cell.x(), cell.y(), cell.z(), rows[q]) - targets[q]);
+                    face_max_residual = std::isfinite(residual)
+                        ? std::max(face_max_residual, residual)
+                        : std::numeric_limits<double>::infinity();
+                  }
+                }
+          }
         }
       } // end Loop 2
+      if (diagnose_face) {
+        std::array<double, 3> sums{};
+        double min_pdf, max_residual;
+        MPI_Allreduce(face_sums.data(), sums.data(), 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&face_min_pdf, &min_pdf, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&face_max_residual, &max_residual, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if (acoustic) {
+          MPI_Allreduce(MPI_IN_PLACE, &face_max_ux_error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        }
+        int rank;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        if (rank == 0) {
+          if (acoustic) {
+            std::ofstream acoustic_log("LBM_AcousticInterface.out", std::ios::app);
+            acoustic_log.precision(17);
+            acoustic_log << boundaryFlag << ' ' << m4_target << ' ' << acoustic_ux
+                         << ' ' << face_max_ux_error << ' ' << min_pdf << ' '
+                         << lbm_pxx_measured << ' ' << md_pxx_full << '\n';
+          }
+          std::ofstream log("LBM_FaceReconstruction.out", std::ios::app);
+          log.precision(17);
+          log << boundaryFlag << ' ' << sums[0] << ' ' << sums[1] << ' '
+              << sums[2] << ' ' << min_pdf << ' ' << max_residual << ' '
+              << rho << ' ' << m4_target << '\n';
+        }
+        if (acoustic && !(min_pdf > 0.0))
+          throw std::runtime_error("Acoustic interface produced a nonpositive face population");
+      }
     }
 
     m_pending_ghost_comm.set(GhostComm::PDF);

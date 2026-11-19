@@ -37,6 +37,7 @@
 #include "stencil/D3Q19.h"
 #include "stencil/Directions.h"
 #include <cmath>
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -79,6 +80,12 @@ FixWlblmpNoCoup::FixWlblmpNoCoup(LAMMPS *lmp, int narg, char **arg) :
 
 
   parse_blocks(narg - 9, &arg[9]);
+  if (nevery <= 0 || !std::isfinite(dx) || dx <= 0.0 ||
+      !std::isfinite(lbm_density) || lbm_density <= 0.0 ||
+      !std::isfinite(rho_md_ref) || rho_md_ref <= 0.0)
+    error->all(FLERR, "Fix wlblmp requires positive finite density, spacing and coupling interval");
+  pxxL_to_obmd = pxxR_to_obmd = (rho_md_ref / 3.0) *
+      std::pow(dx / (nevery * update->dt), 2.0);
 
   double lx = domain->boxhi[0] - domain->boxlo[0];
   double ly = domain->boxhi[1] - domain->boxlo[1];
@@ -213,6 +220,18 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   lb = gen[0](params);
 
   lb->set_flow_mode(flow_mode);
+  const double lb_time = nevery * update->dt;
+  const double amplitude_lbu = flow_mode == "US" ? (us_configured ? us_amplitude_md * lb_time / dx : 0.05) : 0.0;
+  const double frequency_lbu = flow_mode == "US" ? (us_configured ? us_frequency_md * lb_time : 1.0 / 24.0) : 0.0;
+  const double shear_lbu = flow_mode == "shear" ? (shear_configured ? shear_velocity_md * lb_time / dx : 0.04) : 0.0;
+  if (frequency_lbu >= 0.5)
+    error->all(FLERR, "Ultrasound frequency must be below the LB Nyquist frequency");
+  lb->set_flow_parameters(amplitude_lbu, frequency_lbu, shear_lbu);
+  if (comm->me == 0)
+    std::cout << "WLBLMP units: LB_dt=" << lb_time << " rho_MD=" << rho_md_ref
+              << " reference_pressure_MD=" << pxxL_to_obmd
+              << " US_velocity_LB=" << amplitude_lbu << " US_frequency_LB=" << frequency_lbu
+              << " shear_velocity_LB=" << shear_lbu << std::endl;
 
   if (comm->me == 0)
     std::cout << "WLBLMP flow mode = "
@@ -358,16 +377,11 @@ void FixWlblmpNoCoup::init()
 
 void FixWlblmpNoCoup::setup(int /*vflag*/)
 {
-  modify->addstep_compute_all(update->ntimestep + nevery);
+  // This reference does not consume MD moments. Other fixes/outputs schedule
+  // their own computes; no per-atom virial tally is needed for LB updates.
 }
 
-void FixWlblmpNoCoup::end_of_step()
-{
-  // Schedule the next coupling step.  end_of_step() is only called
-  // every nevery steps (gated by Modify::end_of_step()), so this
-  // always points to the next coupling step.
-  modify->addstep_compute_all(update->ntimestep + nevery);
-}
+void FixWlblmpNoCoup::end_of_step() {}
 
 void FixWlblmpNoCoup::output()
 {
@@ -458,11 +472,35 @@ void FixWlblmpNoCoup::parse_blocks(int narg, char **arg)
     iarg += 2;
 }
 
+else if (strcmp(arg[iarg], "rho_md") == 0) {
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing rho_md value");
+    rho_md_ref = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    iarg += 2;
+}
+else if (strcmp(arg[iarg], "ultrasound") == 0) {
+    if (iarg + 2 >= narg) error->all(FLERR, "ultrasound requires velocity amplitude and frequency in MD units");
+    us_amplitude_md = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    us_frequency_md = utils::numeric(FLERR, arg[iarg + 2], false, lmp);
+    if (!std::isfinite(us_amplitude_md) || us_amplitude_md < 0.0 ||
+        !std::isfinite(us_frequency_md) || us_frequency_md < 0.0)
+      error->all(FLERR, "Ultrasound amplitude and frequency must be finite and nonnegative");
+    us_configured = true;
+    iarg += 3;
+}
+else if (strcmp(arg[iarg], "shear_velocity") == 0) {
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing shear_velocity in MD units");
+    shear_velocity_md = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    if (!std::isfinite(shear_velocity_md)) error->all(FLERR, "Shear velocity must be finite");
+    shear_configured = true;
+    iarg += 2;
+}
 else if (strcmp(arg[iarg], "mode") == 0) {
 
     if (iarg + 1 >= narg)
         error->all(FLERR, "Missing mode value in fix wlblmp");
 
+    if (!flow_mode.empty())
+        error->all(FLERR, "Specify exactly one flow mode; repeated mode keywords are not allowed");
     flow_mode = arg[iarg + 1];
 
     if (flow_mode != "shear" &&
@@ -492,12 +530,16 @@ else {
 }
   }
 
+  if (us_configured && flow_mode != "US")
+    error->all(FLERR, "ultrasound parameters require mode US; flow modes cannot be combined");
+  if (shear_configured && flow_mode != "shear")
+    error->all(FLERR, "shear_velocity requires mode shear; flow modes cannot be combined");
   if (!leftinterface_reg || !rightinterface_reg || !leftMDS_reg || !rightMDS_reg)
     error->all(FLERR, "Fix wlblmp requires leftinterface, rightinterface, leftMDS, and rightMDS regions");
     if (flow_mode.empty())
     error->all(
         FLERR,
-        "Fix wlblmp requires mode shear or mode US"
+        "Fix wlblmp requires exactly one mode: shear, US, or EQ"
     );
 }
 
@@ -846,7 +888,6 @@ auto fourth_moments_R = compute_md_fourth_moments(
   md_flux_L_lbu.resize(6);
   md_flux_R_lbu.resize(6);
 
-  const double rho_md_ref = 3.0;
   const double rho_lbm_ref = lbm_density;
   const double dt_lbm_md = static_cast<double>(nevery) * update->dt;
 
@@ -967,53 +1008,19 @@ void *FixWlblmpNoCoup::extract(const char *str, int &dim)
 void FixWlblmpNoCoup::output_lbm_x_profile()
 {
   const int gx = params.grid_dimensions[0];
-  const int gy = params.grid_dimensions[1];
-  const int gz = params.grid_dimensions[2];
-
-  std::vector<double> local_rho_sum(gx, 0.0);
-  std::vector<double> local_ux_sum(gx, 0.0);
-  std::vector<double> local_uy_sum(gx, 0.0);
-  std::vector<double> local_uz_sum(gx, 0.0);
-  std::vector<int64_t> local_count(gx, 0);
-
-  for (int ix = 0; ix < gx; ++ix) {
-    for (int iy = 0; iy < gy; ++iy) {
-      for (int iz = 0; iz < gz; ++iz) {
-
-        const Utils::Vector3i node{ix, iy, iz};
-
-        if (!params.lattice->node_in_local_domain(node)) continue;
-
-        auto rho_opt = lb->get_node_density(node);
-        auto vel_opt = lb->get_node_velocity(node);
-
-        if (!rho_opt || !vel_opt) continue;
-
-        const double rho = *rho_opt;
-        const auto vel = *vel_opt;
-
-        if (!std::isfinite(rho)) continue;
-
-        local_rho_sum[ix] += rho;
-        local_ux_sum[ix]  += vel[0];
-        local_uy_sum[ix]  += vel[1];
-        local_uz_sum[ix]  += vel[2];
-        local_count[ix]++;
-      }
-    }
-  }
-
-  std::vector<double> rho_sum(gx, 0.0);
-  std::vector<double> ux_sum(gx, 0.0);
-  std::vector<double> uy_sum(gx, 0.0);
-  std::vector<double> uz_sum(gx, 0.0);
-  std::vector<int64_t> count(gx, 0);
-
-  MPI_Allreduce(local_rho_sum.data(), rho_sum.data(), gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_ux_sum.data(),  ux_sum.data(),  gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_uy_sum.data(),  uy_sum.data(),  gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_uz_sum.data(),  uz_sum.data(),  gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_count.data(),   count.data(),   gx, MPI_INT64_T, MPI_SUM, world);
+  std::vector<double> local_rho_sum, local_ux_sum, local_uy_sum, local_uz_sum;
+  std::vector<int64_t> local_count;
+  lb->get_local_x_profile(local_rho_sum, local_ux_sum, local_uy_sum,
+                          local_uz_sum, local_count);
+  // Keep the established collective order/message sizes. A packed root-only
+  // Reduce variant regressed measured512-rank performance despite fewer calls.
+  std::vector<double> rho_sum(gx), ux_sum(gx), uy_sum(gx), uz_sum(gx);
+  std::vector<int64_t> count(gx,0);
+  MPI_Allreduce(local_rho_sum.data(),rho_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_ux_sum.data(),ux_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_uy_sum.data(),uy_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_uz_sum.data(),uz_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_count.data(),count.data(),gx,MPI_INT64_T,MPI_SUM,world);
 
   if (comm->me == 0) {
     static bool first_write = true;

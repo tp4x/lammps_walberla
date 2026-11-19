@@ -4,6 +4,7 @@ Run ``python3 input.py`` in the simulation directory.
 """
 
 from pathlib import Path
+import os
 
 import parameters as p
 
@@ -15,6 +16,7 @@ boundary        f p p
 atom_style      atomic
 comm_modify     vel yes
 newton          on
+{processors}
 
 # FOR MD
 region          leftB block {p.leftB_xlo} {p.leftB_xhi} {p.ylo} {p.yhi} {p.zlo} {p.zhi}
@@ -53,7 +55,7 @@ fix             2 all obmd 1 1 {p.seed_obmd} {p.dpxx} {p.freq} {p.alpha} {p.tau}
                 region1 leftB region2 rightB region3 leftshear &
                 region4 rightshear region5 leftBin region6 rightBin &
                 buffersize {p.buffer_size} gfac {p.gfac} stepparallel {p.step_parallel} stepperp {p.step_perp} &
-                maxattempt {p.maxattempt} usher {p.usher_flag} {p.etarget} {p.ds0} {p.dtheta} {p.uovlp} {p.dsolvp} {p.eps} {p.nattempt} charged {p.charge_flag} coupling {p.obmd_coupling}
+                maxattempt {p.maxattempt} usher {p.usher_flag} {p.etarget} {p.ds0} {p.dtheta} {p.uovlp} {p.dsolvp} {p.eps} {p.nattempt} charged {p.charge_flag} coupling {p.obmd_coupling} pressure_ref {p.pressure_md_ref}
 
 {wlblmp_fix}
 
@@ -69,11 +71,11 @@ fix             4 all ave/chunk {p.nmd} 1 {p.nmd} ndenprof density/number file n
 fix             velprof all ave/chunk {p.nmd} 1 {p.nmd} ndenprof vx vy vz file velocity_profile.out
 # ----------------- Output Section -----------------
 thermo          {p.out}
-thermo_style    custom step atoms time etotal pe ke temp press c_temproi_1
+thermo_style    custom step atoms time etotal pe ke temp press c_temproi_1 spcpu
 
 
-#dump            d1 all custom {p.out_traj} traj.lammpstrj id type x y z vx vy vz
-#dump_modify     d1 sort id
+dump            d1 all custom {p.out_traj} traj.lammpstrj id type x y z vx vy vz
+dump_modify     d1 sort id
 run             {p.steps}
 """
 
@@ -86,22 +88,57 @@ def _wlblmp_fix_block():
         "                rightI rightI &\n"
         "                leftMDS leftMDS &\n"
         "                rightMDS rightMDS &\n"
-        f"               mode {p.flow_mode}"
+        f"               mode {p.flow_mode} rho_md {p.rho_md_ref}"
     )
+    if p.flow_mode == "US":
+        common += f" ultrasound {p.ultrasound_velocity_amplitude_md} {p.ultrasound_frequency_md}"
+    elif p.flow_mode == "shear":
+        common += f" shear_velocity {p.shear_velocity_md}"
+    elif p.flow_mode != "EQ":
+        raise ValueError("Select exactly one flow mode: US, shear, or EQ")
     if p.coupling_mode == "coupled":
         return common + f" vtk {p.vtk_output}"
     return common
 
 
+def processor_command():
+    """Choose a uniform decomposition that divides every LBM dimension."""
+    ntasks = int(os.environ.get("SLURM_NTASKS", "1"))
+    cells = tuple(round(length / p.lbm_dx) for length in
+                  (p.xhi - p.xlo, p.yhi - p.ylo, p.zhi - p.zlo))
+    candidates = []
+    for px in range(1, min(ntasks, cells[0]) + 1):
+        if ntasks % px or cells[0] % px:
+            continue
+        for py in range(1, min(ntasks // px, cells[1]) + 1):
+            if (ntasks // px) % py or cells[1] % py:
+                continue
+            pz = ntasks // (px * py)
+            if cells[2] % pz:
+                continue
+            local = tuple(n // r for n, r in zip(cells, (px, py, pz)))
+            if min(local) < 2:  # two ghost layers
+                continue
+            area = local[0]*local[1] + local[0]*local[2] + local[1]*local[2]
+            candidates.append((area, (px, py, pz)))
+    if not candidates:
+        raise ValueError(f"{ntasks} MPI ranks cannot uniformly divide LBM grid {cells}")
+    grid = min(candidates)[1]
+    return "processors     " + " ".join(map(str, grid))
+
+
 def write_in(in_file="in.simulation"):
     Path(in_file).write_text(
-        INPUT_TEMPLATE.format(p=p, wlblmp_fix=_wlblmp_fix_block()),
+        INPUT_TEMPLATE.format(p=p, wlblmp_fix=_wlblmp_fix_block(),
+                              processors=processor_command()),
         encoding="utf-8",
     )
 
 
 if __name__ == "__main__":
     write_in()
+    print("Pressure mapping: p_MD=", p.pressure_md_ref, "stress_to_LB=", p.pressure_to_lbu)
+    print("Sound speeds in MD units: LB=", p.sound_speed_lbm_md, "DPD EOS estimate=", p.sound_speed_dpd_eos)
     print("FLOW_MODE =", p.flow_mode)
     print("COUPLING_MODE =", p.coupling_mode)
     print("file in.simulation is written")

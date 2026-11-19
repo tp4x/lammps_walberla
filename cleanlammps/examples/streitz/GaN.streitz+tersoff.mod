@@ -1,1 +1,0 @@
-../../potentials/GaN.streitz+tersoff.mod

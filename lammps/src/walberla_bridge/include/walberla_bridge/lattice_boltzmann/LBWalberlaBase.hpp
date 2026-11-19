@@ -33,6 +33,7 @@
 #include <utils/Vector.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -62,6 +63,18 @@ public:
 
   /** @brief Perform a ghost communication of the last applied forces field. */
   virtual void ghost_communication_laf() = 0;
+
+  /** @brief Accumulate x-profile sums over owned cells, excluding halos.
+   *
+   * All output vectors are reset to the global x dimension. Density and
+   * velocity use the same accessors as the node getters. Cells with nonfinite
+   * density are skipped, including their velocity and count contributions.
+   * This method performs no MPI reduction or ghost communication.
+   */
+  virtual void get_local_x_profile(
+      std::vector<double> &rho_sum, std::vector<double> &ux_sum,
+      std::vector<double> &uy_sum, std::vector<double> &uz_sum,
+      std::vector<std::int64_t> &count) const = 0;
 
   /** @brief Number of discretized velocities in the PDF. */
   virtual std::size_t stencil_size() const noexcept = 0;
@@ -186,6 +199,8 @@ virtual void set_moment_tensors(
 
   /** @brief Select flow mode: "shear" or "US". */
   virtual void set_flow_mode(std::string const &mode) = 0;
+  // Driving parameters in lattice units; shear is the signed upper-wall speed.
+  virtual void set_flow_parameters(double amplitude, double frequency, double shear) = 0;
   virtual void apply_x_moving_wall_bc(double uy_xlo, double uy_xhi) = 0;
   
   /** @brief Get node velocity. */

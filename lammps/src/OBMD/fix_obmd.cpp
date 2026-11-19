@@ -527,7 +527,6 @@ void FixObmdMerged::pre_exchange()
 {
   int cnt_left, cnt_right, stev_left, stev_right, i;
   double ninsert_left, ninsert_right;
-  double masstotal_left, masstotal_right;
 
   // calculate box dimensions
   double lx = domain->boxhi[0] - domain->boxlo[0];
@@ -551,6 +550,7 @@ double pxxL, pxxR;
 double pxyL, pxyR;
 double pxzL, pxzR;
 
+// multixscale: read shared MD–LB traction from the coupled fix.
 if (coupled == 1) {
 
   // Coupled case: obtain stresses from waLBerla
@@ -594,7 +594,7 @@ if (coupled == 1) {
 } else {
 
   // Uncoupled equilibrium case
-  const double pxx_eq = 189.0;
+  const double pxx_eq = pressure_ref;
 
   pxxL = pxx_eq;
   pxxR = pxx_eq;
@@ -642,9 +642,8 @@ if (coupled == 1) {
 
   int deleted_after_second_delete = ndeleted;
   
-  // calculates total mass in left/right buffer
-  masstotal_left = group->mass(igroup, iregion);
-  masstotal_right = group->mass(igroup, iregion2);
+  // The old unweighted buffer masses were unused. Force normalization is
+  // computed by the g_par/g_perp routines; mass diagnostics are below.
 
   // sum \& distribute
   MPI_Allreduce(vnewl, vnewl_all, 3, MPI_DOUBLE, MPI_SUM, world);
@@ -655,6 +654,7 @@ if (coupled == 1) {
 
   simulation_time += update->dt;
 
+  // multixscale: turn the shared traction into oriented buffer forces.
   // calculates momentum forces on the left buffer
   // substracting momentum of deleted particles
   MathExtra::zero3(momentumForce_left);
@@ -1622,34 +1622,8 @@ void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, 
 
   double gtmp = g_par_global_charged(region, step);
 
-  int local_count_region = 0;
-for (int i = 0; i < nlocal; i++) {
-  if (region && !region->match(x[i][0], x[i][1], x[i][2])) continue;
-  local_count_region++;
-}
-
-int global_count_region = 0;
-MPI_Allreduce(&local_count_region, &global_count_region, 1, MPI_INT, MPI_SUM, world);
-
-/*if (comm->me == 0 && update->ntimestep % 100 == 0) {
-  std::cout << "[OBMD reg_force]"
-            << " step=" << update->ntimestep
-            << " region=" << region->id
-            << " count=" << global_count_region
-            << " gtmp=" << gtmp
-            << " forceX=" << momentumForce[0]
-            << " forceY=" << momentumForce[1]
-            << " forceZ=" << momentumForce[2];
-
-  if (std::fabs(gtmp) > EPSILON) {
-    std::cout << " forceX_over_gtmp=" << momentumForce[0] / gtmp
-              << " forceY_over_gtmp=" << momentumForce[1] / gtmp
-              << " forceZ_over_gtmp=" << momentumForce[2] / gtmp;
-  }
-
-  std::cout << std::endl;
-}*/
-
+  // Region counts formerly reduced here were used only by commented debug
+  // printing. Force normalization remains the independent gtmp reduction.
   if (fabs(gtmp) < EPSILON) {
   if (comm->me == 0) {
     std::cout << "WARNING: OBMD parallel force skipped because gtmp = "
@@ -1661,10 +1635,6 @@ MPI_Allreduce(&local_count_region, &global_count_region, 1, MPI_INT, MPI_SUM, wo
   double gloctmp;
   double unwrap[3];
   double xval, yval, zval;
-  double fapplied_local[3] = {0.0, 0.0, 0.0};
-  double fapplied_all[3]   = {0.0, 0.0, 0.0};
-  int natoms_local = 0;
-  int natoms_all = 0;
 
   for (int i = 0; i < nlocal; i++) {
     if (region && !region->match(x[i][0], x[i][1], x[i][2])) continue;
@@ -1681,10 +1651,6 @@ MPI_Allreduce(&local_count_region, &global_count_region, 1, MPI_INT, MPI_SUM, wo
     f[i][0] += xval;
     f[i][1] += yval;
     f[i][2] += zval;
-    fapplied_local[0] += xval;
-    fapplied_local[1] += yval;
-    fapplied_local[2] += zval;
-    natoms_local++;
 
     if (evflag) {
       v[0] = xval * unwrap[0];
@@ -1696,32 +1662,8 @@ MPI_Allreduce(&local_count_region, &global_count_region, 1, MPI_INT, MPI_SUM, wo
       v_tally(i, v);
     }
   }
-  double local_max_f = 0.0;
-double local_max_v = 0.0;
-
-double **vel = atom->v;
-
-for (int i = 0; i < nlocal; i++) {
-  double fi = std::sqrt(f[i][0]*f[i][0] + f[i][1]*f[i][1] + f[i][2]*f[i][2]);
-  double vi = std::sqrt(vel[i][0]*vel[i][0] + vel[i][1]*vel[i][1] + vel[i][2]*vel[i][2]);
-
-  if (fi > local_max_f) local_max_f = fi;
-  if (vi > local_max_v) local_max_v = vi;
-}
-
-double global_max_f = 0.0;
-double global_max_v = 0.0;
-
-MPI_Allreduce(&local_max_f, &global_max_f, 1, MPI_DOUBLE, MPI_MAX, world);
-MPI_Allreduce(&local_max_v, &global_max_v, 1, MPI_DOUBLE, MPI_MAX, world);
-
-/*if (comm->me == 0 && update->ntimestep % 100 == 0) {
-  std::cout << "[OBMD max]"
-            << " step=" << update->ntimestep
-            << " maxF=" << global_max_f
-            << " maxV=" << global_max_v
-            << std::endl;
-}*/
+  // The old per-call force/velocity maxima were never consumed. Do not scan
+  // every particle and perform two global maxima for disabled debug output.
 
 }
 
@@ -1756,14 +1698,6 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce
   double unwrap[3];
   double xval, yval, zval;
 
-  // create test_force to check obmd
-  double test_perp_force[3];
-  test_perp_force[0] = test_perp_force[1] = test_perp_force[2] = 0.0;
-  double sestevek_perp = 0.0;
-
-  double test_perp_force_all[3];
-  test_perp_force_all[0] = test_perp_force_all[1] = test_perp_force_all[2] = 0.0;
-
   for (int i = 0; i < nlocal; i++) {
     if (region && !region->match(x[i][0], x[i][1], x[i][2])) continue;
     domain->unmap(x[i], image[i], unwrap);
@@ -1780,11 +1714,6 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce
     f[i][1] += yval;
     f[i][2] += zval;
 
-    test_perp_force[0] += shearForce[0] * gloctmp / gtmp;
-    test_perp_force[1] += shearForce[1] * gloctmp / gtmp;
-    test_perp_force[2] += shearForce[2] * gloctmp / gtmp;
-
-    sestevek_perp += gloctmp;
 
     if (evflag) {
       v[0] = xval * unwrap[0];
@@ -1797,7 +1726,7 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce
     }
   }
 
-  MPI_Allreduce(test_perp_force, test_perp_force_all, 3, MPI_DOUBLE, MPI_SUM, world);
+  // Removed the unused test-force sum; applied force and virial are unchanged.
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2402,6 +2331,12 @@ void FixObmdMerged::options(int narg, char **arg)
       coupled = utils::inumeric(FLERR, arg[iarg + 1], false, lmp);
       if (coupled != 0 && coupled != 1)
         error->all(FLERR, "Fix obmd coupling must be 0 or 1");
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "pressure_ref") == 0) {
+      if (iarg + 1 >= narg) error->all(FLERR, "Missing OBMD pressure_ref value");
+      pressure_ref = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+      if (!std::isfinite(pressure_ref) || pressure_ref <= 0.0)
+        error->all(FLERR, "OBMD pressure_ref must be positive and finite");
       iarg += 2;
     } else if (strcmp(arg[iarg], "rate") == 0) {
       rateflag = 1;

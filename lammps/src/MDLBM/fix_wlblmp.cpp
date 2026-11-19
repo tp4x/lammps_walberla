@@ -37,6 +37,8 @@
 #include "stencil/D3Q19.h"
 #include "stencil/Directions.h"
 #include <cmath>
+#include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -78,7 +80,16 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
   pxzR_to_obmd = 0.0;
 
 
+  if (nevery <= 0 || dx <= 0.0 || lbm_density <= 0.0)
+    error->all(FLERR, "Fix wlblmp requires positive coupling interval, spacing and density");
+
   parse_blocks(narg - 9, &arg[9]);
+  if (nevery <= 0 || !std::isfinite(dx) || dx <= 0.0 ||
+      !std::isfinite(lbm_density) || lbm_density <= 0.0 ||
+      !std::isfinite(rho_md_ref) || rho_md_ref <= 0.0)
+    error->all(FLERR, "Fix wlblmp requires positive finite density, spacing and coupling interval");
+  pxxL_to_obmd = pxxR_to_obmd = (rho_md_ref / 3.0) *
+      std::pow(dx / (nevery * update->dt), 2.0);
 
   double lx = domain->boxhi[0] - domain->boxlo[0];
   double ly = domain->boxhi[1] - domain->boxlo[1];
@@ -213,6 +224,18 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   lb = gen[0](params);
 
   lb->set_flow_mode(flow_mode);
+  const double lb_time = nevery * update->dt;
+  const double amplitude_lbu = flow_mode == "US" ? (us_configured ? us_amplitude_md * lb_time / dx : 0.05) : 0.0;
+  const double frequency_lbu = flow_mode == "US" ? (us_configured ? us_frequency_md * lb_time : 1.0 / 24.0) : 0.0;
+  const double shear_lbu = flow_mode == "shear" ? (shear_configured ? shear_velocity_md * lb_time / dx : 0.04) : 0.0;
+  if (frequency_lbu >= 0.5)
+    error->all(FLERR, "Ultrasound frequency must be below the LB Nyquist frequency");
+  lb->set_flow_parameters(amplitude_lbu, frequency_lbu, shear_lbu);
+  if (comm->me == 0)
+    std::cout << "WLBLMP units: LB_dt=" << lb_time << " rho_MD=" << rho_md_ref
+              << " reference_pressure_MD=" << pxxL_to_obmd
+              << " US_velocity_LB=" << amplitude_lbu << " US_frequency_LB=" << frequency_lbu
+              << " shear_velocity_LB=" << shear_lbu << std::endl;
 
   if (comm->me == 0)
     std::cout << "WLBLMP flow mode = "
@@ -361,6 +384,30 @@ void FixWLBLMP::setup(int /*vflag*/)
   modify->addstep_compute_all(update->ntimestep + nevery);
 }
 
+int FixWLBLMP::modify_param(int narg, char **arg)
+{
+  if (strcmp(arg[0], "start_ultrasound") != 0) return 0;
+  if (narg < 3 || flow_mode != "EQ" || update->ntimestep % nevery != 0)
+    error->all(FLERR, "start_ultrasound requires EQ mode, an LB update step, amplitude and frequency");
+
+  const double amplitude = utils::numeric(FLERR, arg[1], false, lmp);
+  const double frequency = utils::numeric(FLERR, arg[2], false, lmp);
+  const double lb_time = nevery * update->dt;
+  if (!std::isfinite(amplitude) || amplitude <= 0.0 ||
+      !std::isfinite(frequency) || frequency <= 0.0 || frequency * lb_time >= 0.5)
+    error->all(FLERR, "start_ultrasound requires positive amplitude and frequency below LB Nyquist");
+
+  // Keep both fluids and the open boundary fix in memory. The first US
+  // integration uses phase zero because EQ never increments the US clock.
+  lb->set_flow_parameters(amplitude * lb_time / dx, frequency * lb_time, 0.0);
+  lb->set_flow_mode("US");
+  flow_mode = "US";
+  if (comm->me == 0)
+    std::cout << "WLBLMP US start after step " << update->ntimestep
+              << ": amplitude_MD=" << amplitude << " frequency_MD=" << frequency << std::endl;
+  return 3;
+}
+
 void FixWLBLMP::end_of_step()
 {
   // Schedule the next coupling step.  end_of_step() is only called
@@ -388,16 +435,20 @@ void FixWLBLMP::post_force(int vflag)
 
   if (step % (nevery) == 0)
   {
-  interface_flux_planes();
-
-  lb->ghost_communication();
-  
-
-  lb->integrate();
-
-
-  lb->ghost_communication();
-}
+    // *** multixscale: test on-site face reconstruction after streaming.
+    // The legacy order collides the imposed stress, then overwrites the
+    // reconstructed arrivals with populations streamed from the LB interior.
+    if (std::getenv("MULTIXSCALE_POST_STREAM")) {
+      lb->integrate();
+      lb->ghost_communication();
+      interface_flux_planes();
+    } else {
+      interface_flux_planes();
+      lb->ghost_communication();
+      lb->integrate();
+    }
+    lb->ghost_communication();
+  }
 
   if (write_vtk) {
     lb->ghost_communication();
@@ -460,11 +511,35 @@ void FixWLBLMP::parse_blocks(int narg, char **arg)
     iarg += 2;
 }
 
+else if (strcmp(arg[iarg], "rho_md") == 0) {
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing rho_md value");
+    rho_md_ref = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    iarg += 2;
+}
+else if (strcmp(arg[iarg], "ultrasound") == 0) {
+    if (iarg + 2 >= narg) error->all(FLERR, "ultrasound requires velocity amplitude and frequency in MD units");
+    us_amplitude_md = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    us_frequency_md = utils::numeric(FLERR, arg[iarg + 2], false, lmp);
+    if (!std::isfinite(us_amplitude_md) || us_amplitude_md < 0.0 ||
+        !std::isfinite(us_frequency_md) || us_frequency_md < 0.0)
+      error->all(FLERR, "Ultrasound amplitude and frequency must be finite and nonnegative");
+    us_configured = true;
+    iarg += 3;
+}
+else if (strcmp(arg[iarg], "shear_velocity") == 0) {
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing shear_velocity in MD units");
+    shear_velocity_md = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    if (!std::isfinite(shear_velocity_md)) error->all(FLERR, "Shear velocity must be finite");
+    shear_configured = true;
+    iarg += 2;
+}
 else if (strcmp(arg[iarg], "mode") == 0) {
 
     if (iarg + 1 >= narg)
         error->all(FLERR, "Missing mode value in fix wlblmp");
 
+    if (!flow_mode.empty())
+        error->all(FLERR, "Specify exactly one flow mode; repeated mode keywords are not allowed");
     flow_mode = arg[iarg + 1];
 
     if (flow_mode != "shear" &&
@@ -494,12 +569,16 @@ else {
 }
   }
 
+  if (us_configured && flow_mode != "US")
+    error->all(FLERR, "ultrasound parameters require mode US; flow modes cannot be combined");
+  if (shear_configured && flow_mode != "shear")
+    error->all(FLERR, "shear_velocity requires mode shear; flow modes cannot be combined");
   if (!leftinterface_reg || !rightinterface_reg || !leftMDS_reg || !rightMDS_reg)
     error->all(FLERR, "Fix wlblmp requires leftinterface, rightinterface, leftMDS, and rightMDS regions");
     if (flow_mode.empty())
     error->all(
         FLERR,
-        "Fix wlblmp requires mode shear or mode US"
+        "Fix wlblmp requires exactly one mode: shear, US, or EQ"
     );
 }
 
@@ -569,7 +648,7 @@ std::vector<double> FixWLBLMP::compute_md_stress_region(
   if (!cstress->peratom_flag || cstress->size_peratom_cols < 6)
     error->all(FLERR, "Compute peratom must provide 6 per-atom stress components");
 
-  if (!(cstress->invoked_flag & Compute::INVOKED_PERATOM)) {
+  if (cstress->invoked_peratom != update->ntimestep) {
     cstress->compute_peratom();
     cstress->invoked_flag |= Compute::INVOKED_PERATOM;
   }
@@ -787,54 +866,53 @@ std::array<double,4> FixWLBLMP::compute_md_density_momentum_region(
 
 void FixWLBLMP::interface_flux_planes(){
 
-md_flux_L = compute_md_stress_region(
-    leftMDS_reg->extent_xlo,
-    leftMDS_reg->extent_xhi,
-    leftMDS_reg->extent_ylo,
-    leftMDS_reg->extent_yhi,
-    leftMDS_reg->extent_zlo,
-    leftMDS_reg->extent_zhi);
-
-md_flux_R = compute_md_stress_region(
-    rightMDS_reg->extent_xlo,
-    rightMDS_reg->extent_xhi,
-    rightMDS_reg->extent_ylo,
-    rightMDS_reg->extent_yhi,
-    rightMDS_reg->extent_zlo,
-    rightMDS_reg->extent_zhi);
-
-auto third_moments_L = compute_md_third_moments(
-    leftMDS_reg->extent_xlo,
-    leftMDS_reg->extent_xhi,
-    leftMDS_reg->extent_ylo,
-    leftMDS_reg->extent_yhi,
-    leftMDS_reg->extent_zlo,
-    leftMDS_reg->extent_zhi);
-
-auto third_moments_R = compute_md_third_moments(
-    rightMDS_reg->extent_xlo,
-    rightMDS_reg->extent_xhi,
-    rightMDS_reg->extent_ylo,
-    rightMDS_reg->extent_yhi,
-    rightMDS_reg->extent_zlo,
-    rightMDS_reg->extent_zhi);
-
-auto fourth_moments_L = compute_md_fourth_moments(
-    leftMDS_reg->extent_xlo,
-    leftMDS_reg->extent_xhi,
-    leftMDS_reg->extent_ylo,
-    leftMDS_reg->extent_yhi,
-    leftMDS_reg->extent_zlo,
-    leftMDS_reg->extent_zhi);
-
-auto fourth_moments_R = compute_md_fourth_moments(
-    rightMDS_reg->extent_xlo,
-    rightMDS_reg->extent_xhi,
-    rightMDS_reg->extent_ylo,
-    rightMDS_reg->extent_yhi,
-    rightMDS_reg->extent_zlo,
-    rightMDS_reg->extent_zhi);
-
+// multixscale: sample both MD slabs together. Third/fourth kinetic moments are not used
+// by the active bridge closure; retain correctly sized API placeholders below.
+  const int icompute = modify->find_compute("peratom");
+  if (icompute < 0)
+    error->all(FLERR, "Fix wlblmp requires: compute peratom all stress/atom NULL");
+  auto *cstress = modify->compute[icompute];
+  if (!cstress->peratom_flag || cstress->size_peratom_cols < 6)
+    error->all(FLERR, "Compute peratom must provide 6 per-atom stress components");
+  if (cstress->invoked_peratom != update->ntimestep) {
+    cstress->compute_peratom();
+    cstress->invoked_flag |= Compute::INVOKED_PERATOM;
+  }
+  std::array<double,22> sampled{};
+  Region *slabs[2] = {leftMDS_reg, rightMDS_reg};
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (!(atom->mask[i] & groupbit)) continue;
+    const auto *x = atom->x[i];
+    const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+    for (int side = 0; side < 2; ++side) {
+      const auto *slab = slabs[side];
+      if (x[0] < slab->extent_xlo || x[0] >= slab->extent_xhi ||
+          x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
+          x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
+      const int offset = 11 * side;
+      for (int k = 0; k < 6; ++k) sampled[offset+k] += cstress->array_atom[i][k];
+      sampled[offset+6] += mass;
+      for (int k = 0; k < 3; ++k) sampled[offset+7+k] += mass * atom->v[i][k];
+      sampled[offset+10] += 1.0;
+    }
+  }
+  MPI_Allreduce(MPI_IN_PLACE, sampled.data(), 22, MPI_DOUBLE, MPI_SUM, world);
+  std::array<double,4> md_rho_mom_L{}, md_rho_mom_R{};
+  std::array<double,4> *rho_mom[2] = {&md_rho_mom_L, &md_rho_mom_R};
+  std::vector<double> *flux[2] = {&md_flux_L, &md_flux_R};
+  for (int side = 0; side < 2; ++side) {
+    const auto *slab = slabs[side];
+    const double volume = (slab->extent_xhi-slab->extent_xlo) *
+                          (slab->extent_yhi-slab->extent_ylo) *
+                          (slab->extent_zhi-slab->extent_zlo);
+    if (volume <= 0.0) error->all(FLERR, "Invalid MD sampling slab volume");
+    flux[side]->assign(7, 0.0);
+    for (int k = 0; k < 6; ++k) (*flux[side])[k] = -sampled[11*side+k]/volume;
+    (*flux[side])[6] = sampled[11*side+10]/volume;
+    for (int k = 0; k < 4; ++k) (*rho_mom[side])[k] = sampled[11*side+6+k]/volume;
+  }
+  const std::vector<double> third_moments_L(10,0.0), third_moments_R(10,0.0);
+  const std::vector<double> fourth_moments_L(15,0.0), fourth_moments_R(15,0.0);
 
   lb->ghost_communication();
 
@@ -848,7 +926,6 @@ auto fourth_moments_R = compute_md_fourth_moments(
   md_flux_L_lbu.resize(6);
   md_flux_R_lbu.resize(6);
 
-  const double rho_md_ref = 3.0;
   const double rho_lbm_ref = lbm_density;
   const double dt_lbm_md = static_cast<double>(nevery) * update->dt;
 
@@ -875,24 +952,6 @@ auto fourth_moments_R = compute_md_fourth_moments(
     fourth_moments_L_lbu[i] = fourth_moments_L[i] * fourth_to_lbu;
     fourth_moments_R_lbu[i] = fourth_moments_R[i] * fourth_to_lbu;
   }
-
-//to check
-auto md_rho_mom_L = compute_md_density_momentum_region(
-    leftMDS_reg->extent_xlo,
-    leftMDS_reg->extent_xhi,
-    leftMDS_reg->extent_ylo,
-    leftMDS_reg->extent_yhi,
-    leftMDS_reg->extent_zlo,
-    leftMDS_reg->extent_zhi);
-
-auto md_rho_mom_R = compute_md_density_momentum_region(
-    rightMDS_reg->extent_xlo,
-    rightMDS_reg->extent_xhi,
-    rightMDS_reg->extent_ylo,
-    rightMDS_reg->extent_yhi,
-    rightMDS_reg->extent_zlo,
-    rightMDS_reg->extent_zhi);
-
 
 const double rho_factor = rho_lbm_ref / rho_md_ref;
 const double u_factor   = dt_lbm_md / dx;
@@ -940,7 +999,7 @@ lb->set_moment_tensors(
 if (num_interface_cells_L == 0 || num_interface_cells_R == 0)
     error->all(FLERR, "No interface cells found while averaging LBM stress");
 
-  // Target_stress_sum_L/R now hold the scalar averaged targets (in LBU).
+  // multixscale: Target_stress_sum_L/R hold the averaged traction targets (in LBU).
   // Convert directly to MD units for OBMD.
   pxxL_to_obmd = Target_stress_sum_L[0] * stress_to_md;
   pxxR_to_obmd = Target_stress_sum_R[0] * stress_to_md;
@@ -950,6 +1009,23 @@ if (num_interface_cells_L == 0 || num_interface_cells_R == 0)
 
   pxzL_to_obmd = Target_stress_sum_L[4] * stress_to_md;
   pxzR_to_obmd = Target_stress_sum_R[4] * stress_to_md;
+
+  // *** multixscale: record the source and returned normal momentum flux
+  // at the same update. The bridge returns their arithmetic mean.
+  // *** multixscale: this inference applies only to the arithmetic blend.
+  const bool acoustic = flow_mode == "US" && std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU");
+  if (!acoustic && comm->me == 0 && std::getenv("MULTIXSCALE_TRACE")) {
+    std::ofstream trace("MD_LB_Traction.out", std::ios::app);
+    trace.precision(17);
+    for (int side = 0; side < 2; ++side) {
+      const double md = (*flux[side])[0];
+      const double target = side == 0 ? pxxL_to_obmd : pxxR_to_obmd;
+      const auto &state = *rho_mom[side];
+      trace << update->ntimestep << ' ' << side << ' ' << md << ' '
+            << 2.0 * target - md << ' ' << target << ' ' << state[0]
+            << ' ' << state[1] << '\n';
+    }
+  }
 }
 
 
@@ -969,53 +1045,19 @@ void *FixWLBLMP::extract(const char *str, int &dim)
 void FixWLBLMP::output_lbm_x_profile()
 {
   const int gx = params.grid_dimensions[0];
-  const int gy = params.grid_dimensions[1];
-  const int gz = params.grid_dimensions[2];
-
-  std::vector<double> local_rho_sum(gx, 0.0);
-  std::vector<double> local_ux_sum(gx, 0.0);
-  std::vector<double> local_uy_sum(gx, 0.0);
-  std::vector<double> local_uz_sum(gx, 0.0);
-  std::vector<int64_t> local_count(gx, 0);
-
-  for (int ix = 0; ix < gx; ++ix) {
-    for (int iy = 0; iy < gy; ++iy) {
-      for (int iz = 0; iz < gz; ++iz) {
-
-        const Utils::Vector3i node{ix, iy, iz};
-
-        if (!params.lattice->node_in_local_domain(node)) continue;
-
-        auto rho_opt = lb->get_node_density(node);
-        auto vel_opt = lb->get_node_velocity(node);
-
-        if (!rho_opt || !vel_opt) continue;
-
-        const double rho = *rho_opt;
-        const auto vel = *vel_opt;
-
-        if (!std::isfinite(rho)) continue;
-
-        local_rho_sum[ix] += rho;
-        local_ux_sum[ix]  += vel[0];
-        local_uy_sum[ix]  += vel[1];
-        local_uz_sum[ix]  += vel[2];
-        local_count[ix]++;
-      }
-    }
-  }
-
-  std::vector<double> rho_sum(gx, 0.0);
-  std::vector<double> ux_sum(gx, 0.0);
-  std::vector<double> uy_sum(gx, 0.0);
-  std::vector<double> uz_sum(gx, 0.0);
-  std::vector<int64_t> count(gx, 0);
-
-  MPI_Allreduce(local_rho_sum.data(), rho_sum.data(), gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_ux_sum.data(),  ux_sum.data(),  gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_uy_sum.data(),  uy_sum.data(),  gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_uz_sum.data(),  uz_sum.data(),  gx, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(local_count.data(),   count.data(),   gx, MPI_INT64_T, MPI_SUM, world);
+  std::vector<double> local_rho_sum, local_ux_sum, local_uy_sum, local_uz_sum;
+  std::vector<int64_t> local_count;
+  lb->get_local_x_profile(local_rho_sum, local_ux_sum, local_uy_sum,
+                          local_uz_sum, local_count);
+  // Keep the established collective order/message sizes. A packed root-only
+  // Reduce variant regressed measured512-rank performance despite fewer calls.
+  std::vector<double> rho_sum(gx), ux_sum(gx), uy_sum(gx), uz_sum(gx);
+  std::vector<int64_t> count(gx,0);
+  MPI_Allreduce(local_rho_sum.data(),rho_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_ux_sum.data(),ux_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_uy_sum.data(),uy_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_uz_sum.data(),uz_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(local_count.data(),count.data(),gx,MPI_INT64_T,MPI_SUM,world);
 
   if (comm->me == 0) {
     static bool first_write = true;
@@ -1054,6 +1096,21 @@ void FixWLBLMP::output_lbm_x_profile()
     }
 
     fout << "\n";
+    // Global lattice mass in lattice units, including MD_middle cells. This
+    // diagnostic is distinct from physical MD mass and from reservoir mass.
+    if (std::getenv("LB_COUPLING_DIAGNOSTICS")) {
+      double total_lattice_mass = 0.0;
+      double reservoir_lattice_mass = 0.0;
+      for (int ix = 0; ix < gx; ++ix) {
+        total_lattice_mass += rho_sum[ix];
+        if (ix < intL_hi[0] || ix >= intR_lo[0])
+          reservoir_lattice_mass += rho_sum[ix];
+      }
+      std::ofstream mass_log("LBM_Mass.out", std::ios::app);
+      mass_log.precision(17);
+      mass_log << update->ntimestep << ' ' << total_lattice_mass << ' '
+               << reservoir_lattice_mass << '\n';
+    }
   }
 }
 

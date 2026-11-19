@@ -2,6 +2,8 @@
 #!/usr/bin/env python3
 
 import os
+import shutil
+from pathlib import Path
 import yaml
 import numpy as np
 from argparse import ArgumentParser
@@ -67,6 +69,8 @@ elif(hpc == 'karolina'):
 
 
 def write_slurm_script(N, ncpus, ngpus):
+        # Karolina qgpu requires whole GPU nodes for multi-node jobs.
+        allocated_gpus = 8 if hpc == "karolina" and N > 1 else ngpus
         N_tmp = str(N).zfill(3)
         ncpus_tmp = str(ncpus).zfill(3)
         text = f'''#!/bin/bash
@@ -76,10 +80,12 @@ def write_slurm_script(N, ncpus, ngpus):
 #SBATCH --time=00:40:00
 #SBATCH --nodes={N}
 #SBATCH --ntasks-per-node={ncpus}
-#SBATCH --gres=gpu:{ngpus}
+#SBATCH --gres=gpu:{allocated_gpus}
 #SBATCH --output=output.out
 #SBATCH --error=output.err
 
+set -euo pipefail
+export OMP_NUM_THREADS=1
 export OMP_PROC_BIND=false
 
 # source="../../build_kk/lmp_mpi"
@@ -87,7 +93,7 @@ export OMP_PROC_BIND=false
 # exec="/ceph/hpc/home/tilen.potisk/MultiXscale/MX-Coupling/OBMD-LAMMPS-extension/code/build_gpu/lmp_mpi"
 
 # karolina
-exec="../../lammps/build_mpip/lmp_mpi"
+exec="{Path(__file__).resolve().parents[1] / 'lammps/build_mpip/lmp_mpi'}"
 
 # source /cvmfs/software.eessi.io/versions/2025.06/init/lmod/bash
 
@@ -101,7 +107,9 @@ exec="../../lammps/build_mpip/lmp_mpi"
 #module load CMake/3.24.3-GCCcore-12.2.0
 #module load OpenMPI/4.1.4-GCC-12.2.0
 
+set +u
 source loadmodules.sh
+set -u
 
 
 python3 input.py
@@ -122,13 +130,12 @@ mpirun -np "$SLURM_NTASKS" --mca pml ucx --mca btl '^uct,ofi' --mca mtl '^ofi' $
 
 for N in node_list:
     itmp = str(N).zfill(3)
-    os.system(f'mkdir -p node{itmp}_ngpus{ngpus}_ncpus{ncpus}')
-    os.system(f'cp main/input.py node{itmp}_ngpus{ngpus}_ncpus{ncpus}')
-    os.system(f'cp main/parameters.py node{itmp}_ngpus{ngpus}_ncpus{ncpus}')
-    os.system(f'cp main/dpd.data node{itmp}_ngpus{ngpus}_ncpus{ncpus}')
-    os.system(f'cp main/loadmodules.sh node{itmp}_ngpus{ngpus}_ncpus{ncpus}')
-    os.system(f'cp main/box.yaml node{itmp}_ngpus{ngpus}_ncpus{ncpus}')
-    file_vega = open(f'node{itmp}_ngpus{ngpus}_ncpus{ncpus}/run_N{itmp}n{ncpus}g{ngpus}.sbatch', 'w')
+    workspace = Path(__file__).resolve().parent
+    case = workspace / 'scaling' / f'node{itmp}_ngpus{ngpus}_ncpus{ncpus}'
+    case.mkdir(parents=True, exist_ok=True)
+    for filename in ('input.py', 'parameters.py', 'dpd.data', 'loadmodules.sh', 'box.yaml'):
+        shutil.copy2(workspace / 'main' / filename, case / filename)
+    file_vega = (case / f'run_N{itmp}n{ncpus}g{ngpus}.sbatch').open('w')
     text_vega = write_slurm_script(N, ncpus, ngpus)
     file_vega.write(text_vega)
     file_vega.close()

@@ -1,25 +1,26 @@
 
 #!/bin/bash
 
-# Deletes previously measured data 
-bash clean_all.sh
+set -euo pipefail
+cd "$(dirname "$0")"
 
-maxnodes=2      # maximum number of nodes to use
-ranks=12         # number of ranks per node (same as GPUs)
-gpus=1          # number of GPUs per node
-mode='linear'   # 'power' = 1, 2, 4, 8, 16, ... 'linear' = 1, 2, 3, 4, 5, ...
-hpc='karolina'  # 'vega' or 'deucalion' or 'karolina', any other value does not specify an account in SBATCH
+maxnodes=${MAX_NODES:-2}      # maximum number of nodes to use
+ranks=${RANKS_PER_NODE:-10}   # MPI ranks per node; must divide the LBM lattice
+gpus=${GPUS_PER_NODE:-1}     # GPUs per node; multi-node qgpu requires 8
+mode=${SCALE_MODE:-linear} # power or linear
+hpc='karolina'
+
+# Always regenerate particles after geometry changes.
+(cd main && python3 generate_data.py)
 
 python3 generate_scaling.py -N 1 ${maxnodes} -n ${ranks} -g ${gpus} -m ${mode} -H ${hpc}
 
-directory='.'
-
-for dir in $directory/node*/
-do
-  cd $dir
-  file=$(find -type f -name '*.sbatch')
-  echo "Running sbatch $file"
-  #sbatch $file
-  cd ..
+for dir in ./scaling/node*_ngpus${gpus}_ncpus${ranks}/; do
+  [[ -d "$dir" ]] || continue
+  file=$(find "$dir" -maxdepth 1 -name '*.sbatch' -print -quit)
+  echo "Prepared $file"
+  if [[ ${SUBMIT:-0} == 1 ]]; then
+    (cd "$dir" && sbatch "$(basename "$file")")
+  fi
 done
 
