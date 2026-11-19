@@ -6,8 +6,32 @@ lammps/build*
 test*.sh
 Testing
 
+lammps_bckp
 
 lammps/examples/mdlbm/runs/
+
+# Generated coupling simulations, scaling campaigns, and validation data
+scaling_mar2026/tests/
+scaling_mar2026/scaling/
+scaling_mar2026/legacy/
+scaling_mar2026/main/__pycache__/
+scaling_mar2026/main/dpd.data
+scaling_mar2026/main/dpd_8map_obmd_shifted.data
+**/production/
+**/equilibration/
+**/log.lammps
+**/output.out
+**/output.err
+**/slurm-*.out
+**/*.lammpstrj
+**/*.restart
+**/velocity_wave.png
+**/velocity_reference.png
+**/current_waves.png
+**/analysis/**/*.png
+**/analysis/**/*.pdf
+**/analysis_live/**/*.png
+**/analysis_live/**/*.pdf
 
 scaling_mar2026/main/__pycache__
 scaling_mar2026/main/box (Copy).yaml
