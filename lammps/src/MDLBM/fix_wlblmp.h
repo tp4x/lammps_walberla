@@ -43,6 +43,7 @@ class FixWLBLMP : public Fix {
   void setup(int) override;
   void post_force(int) override;
   void end_of_step() override;
+  void post_run() override;
   int modify_param(int, char **) override;
 std::vector<double> compute_md_stress_region(
     double xlo_region, double xhi_region,
@@ -71,12 +72,16 @@ std::vector<double> compute_md_stress_region(
   double dx, lbm_kbt, lbm_viscosity, lbm_density;
 
   std::string flow_mode;
+  double pressure_offset_md = 0.0; // physical pressure minus converted lattice pressure
   double rho_md_ref = 3.0; // MD mass density, not particle number density
   double us_amplitude_md = 0.0, us_frequency_md = 0.0, shear_velocity_md = 0.0;
   bool us_configured = false, shear_configured = false;
   bool vtk_output = true;
+  bool gpu_backend = false;
 
   Utils::Vector3i CSL_lo, CSL_hi, CSR_lo, CSR_hi;
+  double *roi_mass_crossing = nullptr;
+  void apply_closed_slit_mass_balance(const std::array<double, 2> &before);
   Utils::Vector3i intL_lo, intL_hi, intR_lo, intR_hi;
   Utils::Vector3i mdL_lo, mdL_hi, mdR_lo, mdR_hi;
   
@@ -98,11 +103,31 @@ std::vector<double> compute_md_stress_region(
 
 
   void parse_blocks(int, char **);
-  void interface_flux_planes();
+  void interface_flux_planes(const std::array<double, 3> *left_flux = nullptr,
+                             const std::array<double, 3> *right_flux = nullptr,
+                             bool share_normal_flux = false);
+  void relax_interface_velocity(int component);
+  void sample_relaxation_velocity(int component);
+  bool velocity_relaxation_active() const {
+    return velocity_relaxation > 0.0 &&
+           (flow_mode == "US" || (flow_mode == "shear" && shear_normal_relaxation));
+  }
+  bool shear_normal_relaxation = false;
+  bool relaxation_via_obmd = false;
+  std::array<std::array<double, 3>, 2> obmd_relaxation_force{};
+  bool tangential_relaxation_active() const { return tangential_relaxation > 0.0 && flow_mode == "shear"; }
+  double tangential_relaxation = 0.0;
+  bool paired_face_relaxation = false;
+  bool continuum_relaxation = false;
+  std::array<double, 8> relaxation_samples{};
+  double velocity_relaxation = 0.0;
+  double gradient_relaxation = 0.0;
   void *extract(const char *str, int &dim) override;
 
   void output(); 
   void output_lbm_x_profile();
+  void communicate_lb_ghosts();
+  void integrate_lb();
 
 
     

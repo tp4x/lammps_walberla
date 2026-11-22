@@ -28,6 +28,8 @@ FixStyle(obmd, FixObmdMerged)
 #define LMP_FIX_OBMD_MERGED_H
 
 #include "fix.h"
+
+#include <cstdlib>
 #include <fstream>
 
 namespace LAMMPS_NS {
@@ -45,6 +47,15 @@ class FixObmdMerged : public Fix {
   void *extract(const char *, int &);
 
  private:
+  const bool slit_y = std::getenv("MULTIXSCALE_SLIT_Y") != nullptr;
+
+  const bool trace_face_mass = slit_y && std::getenv("MULTIXSCALE_TRACE_FACE_MASS");
+  double face_mass_local[4]{};  // Left/right inserted, then left/right deleted.
+
+  const bool conserve_face_mass = std::getenv("MULTIXSCALE_CONSERVE_FACE_MASS");
+  double roi_mass_crossing[2]{};
+  void tally_roi_crossings();
+
   int ninsert, ntype, nfreq, seed;
   class Region *iregion, *iregion2, *iregion3, *iregion4, *iregion5, *iregion6;
   int globalflag, localflag, maxattempt, rateflag, scaleflag, targetflag;
@@ -127,7 +138,7 @@ class FixObmdMerged : public Fix {
   void try_inserting(Region *, int, double *vnewl, double *vnewr);
   void try_deleting(Region *, double *vnewl, double *vnewr);
   void reg_force(int, Region *, double *, int);
-  void reg_force_perp(int, Region *, double *, int);
+  void reg_force_perp(int, Region *, const double *, int, bool relaxation = false);
   double g_par_global(Region *, int);
   double g_par_global_charged(Region *, int);
   double g_perp_global(Region *, int);
@@ -164,6 +175,7 @@ class FixObmdMerged : public Fix {
   double mtot;
 
   double fusher[3];
+  const double *relaxation_force[2]{};
   double shearForce_left[3];
   double shearForce_right[3];
   double simulation_time;

@@ -137,8 +137,10 @@ target_link_libraries(espresso_walberla_codegen
                       PRIVATE espresso::walberla::cpp_flags)
 
 if(WALBERLA_BUILD_WITH_CUDA)
-  espresso_add_gpu_library(espresso_walberla_cuda SHARED)
-  espresso_add_gpu_library(espresso_walberla_codegen_cuda SHARED)
+  add_library(espresso_walberla_cuda SHARED)
+  add_library(espresso_walberla_codegen_cuda SHARED)
+  set_target_properties(espresso_walberla_cuda espresso_walberla_codegen_cuda
+    PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   add_library(espresso::walberla_cuda ALIAS espresso_walberla_cuda)
   add_library(espresso::walberla_codegen_cuda ALIAS
               espresso_walberla_codegen_cuda)

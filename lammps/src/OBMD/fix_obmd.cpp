@@ -19,6 +19,7 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_obmd.h"
+#include "../MDLBM/coupling_profile.h"
 
 #include "atom.h"
 #include "atom_vec.h"
@@ -397,6 +398,23 @@ void FixObmdMerged::init()
   iregion6 = domain->get_region_by_id(idregion6);    // INSERTION RIGHT
   if (!iregion6) error->all(FLERR, "Region ID for fix obmd does not exist");
 
+  if (conserve_face_mass &&
+      (!slit_y || !coupled || nfreq != 1 ||
+       !utils::strmatch(update->integrate_style, "^verlet") ||
+       iregion5->extent_xhi > iregion->extent_xhi ||
+       iregion6->extent_xlo < iregion2->extent_xlo))
+    error->all(FLERR, "Conservative face mass requires each-step atomic OBMD with insertion outside the MD ROI");
+  if (slit_y) {
+    if (mode != ATOM || !iregion->bboxflag || !iregion2->bboxflag)
+      error->all(FLERR, "OBMD slit requires atomic insertion and bounded buffers");
+    const double tol = 1.0e-8;
+    if (std::abs(iregion->extent_ylo - iregion2->extent_ylo) > tol ||
+        std::abs(iregion->extent_yhi - iregion2->extent_yhi) > tol ||
+        std::abs(iregion->extent_zlo - iregion2->extent_zlo) > tol ||
+        std::abs(iregion->extent_zhi - iregion2->extent_zhi) > tol)
+      error->all(FLERR, "OBMD slit buffers must have matching y-z cross sections");
+  }
+
   // check that no deletable atoms are in atom->firstgroup
   // deleting such an atom would not leave firstgroup atoms first
   if (atom->firstgroup >= 0) {
@@ -515,6 +533,9 @@ void FixObmdMerged::setup(int vflag)
     initialize_output_file(
         "MD_Mass.out",
         "# step atoms md_mass ninserted ndeleted mass_inserted mass_deleted corrected_md_mass\n");
+    if (trace_face_mass)
+      initialize_output_file("OBMD_FaceMass.out",
+          "# step left_inserted left_deleted right_inserted right_deleted left_buffer_atoms right_buffer_atoms\n");
   }
 
   if (utils::strmatch(update->integrate_style, "^verlet")) post_force(vflag);
@@ -523,15 +544,31 @@ void FixObmdMerged::setup(int vflag)
 /* ----------------------------------------------------------------------
    perform particle/molecule insertions/deletions
 ------------------------------------------------------------------------- */
+void FixObmdMerged::tally_roi_crossings()
+{
+  const double planes[2] = {iregion->extent_xhi, iregion2->extent_xlo};
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (!(atom->mask[i] & groupbit)) continue;
+    // Standard velocity Verlet has just advanced x with the stored half-step velocity.
+    const double x_new = atom->x[i][0];
+    const double x_old = x_new - update->dt * atom->v[i][0];
+    const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+    roi_mass_crossing[0] += mass * (int(x_new >= planes[0]) - int(x_old >= planes[0]));
+    roi_mass_crossing[1] += mass * (int(x_new < planes[1]) - int(x_old < planes[1]));
+  }
+}
+
 void FixObmdMerged::pre_exchange()
 {
+  const CouplingProfile::Scope timer(CouplingProfile::OBMD_PRE_EXCHANGE, update->ntimestep);
   int cnt_left, cnt_right, stev_left, stev_right, i;
   double ninsert_left, ninsert_right;
+  if (conserve_face_mass) tally_roi_crossings();
 
   // calculate box dimensions
   double lx = domain->boxhi[0] - domain->boxlo[0];
-  double ly = domain->boxhi[1] - domain->boxlo[1];
-  double lz = domain->boxhi[2] - domain->boxlo[2];
+  double ly = slit_y ? iregion->extent_yhi - iregion->extent_ylo : domain->yprd;
+  double lz = slit_y ? iregion->extent_zhi - iregion->extent_zlo : domain->zprd;
 
   // fetch the curret value of momentum/energy flux if it is not CONSTANT
   if (varflag != CONSTANT) {
@@ -582,6 +619,9 @@ if (coupled == 1) {
     error->all(FLERR,
                "Could not extract stress values from fix wlblmp");
 
+  relaxation_force[0] = static_cast<double *>(fix_wlblmp->extract("relaxation_force_left", dim));
+  relaxation_force[1] = static_cast<double *>(fix_wlblmp->extract("relaxation_force_right", dim));
+
   pxxL = *pxxL_ptr;
   pxxR = *pxxR_ptr;
 
@@ -590,10 +630,18 @@ if (coupled == 1) {
 
   pxzL = *pxzL_ptr;
   pxzR = *pxzR_ptr;
+  if (comm->me == 0 && std::getenv("MULTIXSCALE_TRACE_HANDOFF")) {
+    std::ofstream trace("OBMD_TractionRead.out", std::ios::app);
+    trace.precision(17);
+    trace << update->ntimestep << ' ' << pxxL << ' ' << pxxR << ' '
+          << pxyL << ' ' << pxyR << ' ' << pxzL << ' ' << pxzR << '\n';
+  }
+
 
 } else {
 
   // Uncoupled equilibrium case
+  relaxation_force[0] = relaxation_force[1] = nullptr;
   const double pxx_eq = pressure_ref;
 
   pxxL = pxx_eq;
@@ -645,9 +693,28 @@ if (coupled == 1) {
   // The old unweighted buffer masses were unused. Force normalization is
   // computed by the g_par/g_perp routines; mass diagnostics are below.
 
-  // sum \& distribute
-  MPI_Allreduce(vnewl, vnewl_all, 3, MPI_DOUBLE, MPI_SUM, world);
-  MPI_Allreduce(vnewr, vnewr_all, 3, MPI_DOUBLE, MPI_SUM, world);
+  // Sum both face impulses in one collective. Each component is independent,
+  // so packing the six values preserves the deletion momentum accounting while
+  // removing one MPI collective from every OBMD pre_exchange call.
+  double vnew_faces[6] = {vnewl[0], vnewl[1], vnewl[2],
+                          vnewr[0], vnewr[1], vnewr[2]};
+  double vnew_faces_all[6];
+  MPI_Allreduce(vnew_faces, vnew_faces_all, 6, MPI_DOUBLE, MPI_SUM, world);
+  for (int d = 0; d < 3; ++d) {
+    vnewl_all[d] = vnew_faces_all[d];
+    vnewr_all[d] = vnew_faces_all[d + 3];
+  }
+
+  if (trace_face_mass && update->ntimestep % 100 == 0) {
+    double total[4]{};
+    MPI_Reduce(face_mass_local, total, 4, MPI_DOUBLE, MPI_SUM, 0, world);
+    if (comm->me == 0) {
+      std::ofstream trace("OBMD_FaceMass.out", std::ios::app);
+      trace.precision(17);
+      trace << update->ntimestep << ' ' << total[0] << ' ' << total[2] << ' '
+            << total[1] << ' ' << total[3] << ' ' << cnt_left << ' ' << cnt_right << '\n';
+    }
+  }
 
   // area of the buffer - ROI interface
   double area = ly * lz;
@@ -796,6 +863,7 @@ if (update->ntimestep % 2800 == 0) {
 ------------------------------------------------------------------------- */
 void FixObmdMerged::try_deleting(Region *region, double *vnewl, double *vnewr)
 {
+  const CouplingProfile::Scope timer(CouplingProfile::OBMD_DELETE, update->ntimestep);
 
   int i, j, m, iwhichglobal, iwhichlocal;
   int ndel, ndeltopo[4];
@@ -825,19 +893,23 @@ void FixObmdMerged::try_deleting(Region *region, double *vnewl, double *vnewr)
   double fusher[3];
 
   int ncount = 0;
-  for (i = 0; i < nlocal; i++) {
-    const double delete_tol = 1.0e-6;
-
-if (x[i][0] < boxl - delete_tol || x[i][0] > boxh + delete_tol){
-      /* std::cout << "Deleting x[i][0] = " << x[i][0] << " i = " << i << " type[i] = " << type[i]
-                << " global id = " << atom->tag[i] << std::endl; */
-      list[ncount++] = i;
+  {
+    const CouplingProfile::Scope scan_timer(CouplingProfile::OBMD_DELETE_SCAN, update->ntimestep);
+    for (i = 0; i < nlocal; i++) {
+      if (slit_y && !(mask[i] & groupbit)) continue;
+      const double delete_tol = 1.0e-6;
+      if (x[i][0] < boxl - delete_tol || x[i][0] > boxh + delete_tol)
+        list[ncount++] = i;
     }
   }
 
   int nall, nbefore;
-  MPI_Allreduce(&ncount, &nall, 1, MPI_INT, MPI_SUM, world);
-  MPI_Scan(&ncount, &nbefore, 1, MPI_INT, MPI_SUM, world);
+  {
+    const CouplingProfile::Scope collective_timer(CouplingProfile::OBMD_DELETE_COLLECTIVES,
+                                                  update->ntimestep);
+    MPI_Allreduce(&ncount, &nall, 1, MPI_INT, MPI_SUM, world);
+    MPI_Scan(&ncount, &nbefore, 1, MPI_INT, MPI_SUM, world);
+  }
   nbefore -= ncount;
 
   ndel = 0;
@@ -896,8 +968,12 @@ if (x[i][0] < boxl - delete_tol || x[i][0] > boxh + delete_tol){
       // logic with ndeltopo is to count # of deleted bonds,angles,etc
       // for atom->molecular = Atom::MOLECULAR, do this for each deleted atom in molecule
       // for atom->molecular = Atom::TEMPLATE, use Molecule counts for just 1st atom in mol
-      MPI_Allreduce(&me, &proc, 1, MPI_INT, MPI_MAX, world);
-      MPI_Bcast(&imolecule, 1, MPI_LMP_TAGINT, proc, world);
+      {
+        const CouplingProfile::Scope collective_timer(CouplingProfile::OBMD_DELETE_COLLECTIVES,
+                                                      update->ntimestep);
+        MPI_Allreduce(&me, &proc, 1, MPI_INT, MPI_MAX, world);
+        MPI_Bcast(&imolecule, 1, MPI_LMP_TAGINT, proc, world);
+      }
       ndelone = 0;
       for (i = 0; i < nlocal; i++) {
         if (imolecule && molecule[i] == imolecule) {
@@ -974,10 +1050,14 @@ if (x[i][0] < boxl - delete_tol || x[i][0] > boxh + delete_tol){
       // update ndel,ncount,nall,nbefore
       // ndelall is total atoms deleted on this iteration
       // ncount is already correct, so resum to get nall and nbefore
-      MPI_Allreduce(&ndelone, &ndelall, 1, MPI_INT, MPI_SUM, world);
-      ndel += ndelall;
-      MPI_Allreduce(&ncount, &nall, 1, MPI_INT, MPI_SUM, world);
-      MPI_Scan(&ncount, &nbefore, 1, MPI_INT, MPI_SUM, world);
+      {
+        const CouplingProfile::Scope collective_timer(CouplingProfile::OBMD_DELETE_COLLECTIVES,
+                                                      update->ntimestep);
+        MPI_Allreduce(&ndelone, &ndelall, 1, MPI_INT, MPI_SUM, world);
+        ndel += ndelall;
+        MPI_Allreduce(&ncount, &nall, 1, MPI_INT, MPI_SUM, world);
+        MPI_Scan(&ncount, &nbefore, 1, MPI_INT, MPI_SUM, world);
+      }
       nbefore -= ncount;
     }
   }
@@ -1001,7 +1081,9 @@ double del_xmax_local = -1.0e100;
 
   for (i = nlocal - 1; i >= 0; i--) {
     if (mark[i]) {
-            if (x[i][0] < 0.5 * (boxh + boxl)) {
+      const bool left = x[i][0] < 0.5 * (boxh + boxl);
+      if (trace_face_mass) face_mass_local[left ? 2 : 3] += mass[type[i]];
+      if (left) {
         vnewl[0] += mass[type[i]] * vel[i][0];
         vnewl[1] += mass[type[i]] * vel[i][1];
         vnewl[2] += mass[type[i]] * vel[i][2];
@@ -1025,7 +1107,11 @@ double del_xmax_local = -1.0e100;
 
   if (mode == MOLECULE) {
     int all[4];
-    MPI_Allreduce(ndeltopo, all, 4, MPI_INT, MPI_SUM, world);
+    {
+      const CouplingProfile::Scope collective_timer(CouplingProfile::OBMD_DELETE_COLLECTIVES,
+                                                    update->ntimestep);
+      MPI_Allreduce(ndeltopo, all, 4, MPI_INT, MPI_SUM, world);
+    }
     atom->nbonds -= all[0];
     atom->nangles -= all[1];
     atom->ndihedrals -= all[2];
@@ -1046,6 +1132,7 @@ double del_xmax_local = -1.0e100;
 
 void FixObmdMerged::try_inserting(Region *iregion_var, int stev, double *vnewl, double *vnewr)
 {
+  const CouplingProfile::Scope timer(CouplingProfile::OBMD_INSERT, update->ntimestep);
   int i, m, n, nlocalprev, imol, natom, flag, flagall, me, sum_all, ninsert;
   double coord[3], lamda[3], delx, dely, delz, rsq;
   double r[3], vnew[3], rotmat[3][3], quat[4];
@@ -1337,6 +1424,10 @@ int success_count = 0;
               onemols[imol]->quat_external = quat;
               atom->add_molecule_atom(onemols[imol], m, n, maxtag_all);
             }
+            if (trace_face_mass) {
+              const bool left = iregion_var == iregion5;
+              face_mass_local[left ? 0 : 1] += atom->mass[atom->type[n]];
+            }
             modify->create_attribute(n);
           }
         }
@@ -1435,11 +1526,16 @@ int success_count = 0;
 
 void FixObmdMerged::post_force(int vflag)
 {
+  const CouplingProfile::Scope timer(CouplingProfile::OBMD_POST_FORCE, update->ntimestep);
   if (update->ntimestep % nevery) { return; }
 
   // parallel forces
   reg_force(vflag, iregion, momentumForce_left, step_parallel);
   reg_force(vflag, iregion2, momentumForce_right, step_parallel);
+
+  // Apply the held correction independently of the nominal traction load.
+  if (relaxation_force[0]) reg_force_perp(vflag, iregion, relaxation_force[0], step_perp, true);
+  if (relaxation_force[1]) reg_force_perp(vflag, iregion2, relaxation_force[1], step_perp, true);
 
   // tangential forces only if non zero 
     if (fabs(shearForce_left[0]) > EPSILON ||
@@ -1495,6 +1591,7 @@ double FixObmdMerged::g_par_global_charged(Region *region, int step)
       double mass_temp = mass[type[i]];
 
       // (looping over nlocals) check if in prescribed region, continue if not
+      if (slit_y && !(atom->mask[i] & groupbit)) continue;
       if (region && !region->match(x[i][0], x[i][1], x[i][2])) continue;
 
       // if here ... molecule in buffer
@@ -1590,6 +1687,7 @@ double FixObmdMerged::g_perp_global_charged(Region *iregion_var, int step)
       // mass of a particle
       double mass_temp = mass[type[i]];
 
+      if (slit_y && !(atom->mask[i] & groupbit)) continue;
       if (iregion_var && !iregion_var->match(x[i][0], x[i][1], x[i][2])) continue;
       g_perp_all += mass_temp;
     }
@@ -1637,6 +1735,7 @@ void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, 
   double xval, yval, zval;
 
   for (int i = 0; i < nlocal; i++) {
+    if (slit_y && !(mask[i] & groupbit)) continue;
     if (region && !region->match(x[i][0], x[i][1], x[i][2])) continue;
     domain->unmap(x[i], image[i], unwrap);
     mass_tmp = mass[type[i]];
@@ -1669,7 +1768,8 @@ void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, 
 
 /* ---------------------------------------------------------------------- */
 
-void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce, int step)
+void FixObmdMerged::reg_force_perp(int vflag, Region *region, const double *shearForce, int step,
+                                      bool relaxation)
 {
   if (region) region->prematch();
   v_init(vflag);
@@ -1698,7 +1798,11 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce
   double unwrap[3];
   double xval, yval, zval;
 
+  const bool trace_force = std::getenv("MULTIXSCALE_TRACE_HANDOFF") != nullptr;
+  const bool trace_relaxation = relaxation && std::getenv("LB_COUPLING_DIAGNOSTICS");
+  double applied[3]{};
   for (int i = 0; i < nlocal; i++) {
+    if (slit_y && !(atom->mask[i] & groupbit)) continue;
     if (region && !region->match(x[i][0], x[i][1], x[i][2])) continue;
     domain->unmap(x[i], image[i], unwrap);
     mass_tmp = mass[type[i]];
@@ -1710,9 +1814,16 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce
     yval = shearForce[1] * gloctmp / gtmp;
     zval = shearForce[2] * gloctmp / gtmp;
 
+    const double old_x = f[i][0];
+    const double old_y = f[i][1], old_z = f[i][2];
     f[i][0] += xval;
     f[i][1] += yval;
     f[i][2] += zval;
+    if (trace_force || trace_relaxation) {
+      applied[0] += f[i][0] - old_x;
+      applied[1] += f[i][1] - old_y;
+      applied[2] += f[i][2] - old_z;
+    }
 
 
     if (evflag) {
@@ -1726,7 +1837,23 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, double *shearForce
     }
   }
 
-  // Removed the unused test-force sum; applied force and virial are unchanged.
+  if (trace_force || trace_relaxation) {
+    MPI_Allreduce(MPI_IN_PLACE, applied, 3, MPI_DOUBLE, MPI_SUM, world);
+    if (comm->me == 0) {
+      std::ofstream trace(relaxation ? "OBMD_RelaxationForce.out" : "OBMD_TangentialForce.out",
+                          std::ios::app);
+      trace.precision(17);
+      trace << update->ntimestep << ' ' << (region == iregion ? 0 : 1);
+      if (relaxation) {
+        for (int i = 0; i < 3; ++i) trace << ' ' << shearForce[i];
+        for (double force : applied) trace << ' ' << force;
+      } else {
+        trace << ' ' << shearForce[1] << ' ' << shearForce[2]
+              << ' ' << applied[1] << ' ' << applied[2];
+      }
+      trace << '\n';
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2397,6 +2524,17 @@ void FixObmdMerged::options(int narg, char **arg)
 
 void *FixObmdMerged::extract(const char *str, int &itype)
 {
+  if (strcmp(str, "roi_mass_crossing") == 0 && conserve_face_mass) {
+    itype = 1;
+    return roi_mass_crossing;
+  }
+  if (strcmp(str, "roi_mass_planes") == 0 && conserve_face_mass) {
+    itype = 1;
+    static double planes[2];
+    planes[0] = iregion->extent_xhi;
+    planes[1] = iregion2->extent_xlo;
+    return planes;
+  }
   if (strcmp(str, "radius") == 0) {
     if (mode == ATOM) {
       if (itype == ntype)

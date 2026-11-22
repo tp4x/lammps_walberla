@@ -74,6 +74,7 @@ std::vector<double> compute_md_stress_region(
   double us_amplitude_md = 0.0, us_frequency_md = 0.0, shear_velocity_md = 0.0;
   bool us_configured = false, shear_configured = false;
   bool vtk_output = false;
+  bool gpu_backend = false;
 
   Utils::Vector3i CSL_lo, CSL_hi, CSR_lo, CSR_hi;
   Utils::Vector3i intL_lo, intL_hi, intR_lo, intR_hi;

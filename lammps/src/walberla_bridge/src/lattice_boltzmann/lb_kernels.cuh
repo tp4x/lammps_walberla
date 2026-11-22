@@ -52,7 +52,6 @@ template <> struct KernelTrait<double, Arch::GPU> {
   using CollisionModelLeesEdwards =
       pystencils::CollideSweepDoublePrecisionLeesEdwardsCUDA;
   using StreamSweep = pystencils::StreamSweepDoublePrecisionCUDA;
-  using MomentumFluxSweep = pystencils::MomentumFluxSweepDoublePrecision;
   using InitialPDFsSetter = pystencils::InitialPDFsSetterDoublePrecisionCUDA;
   using PackInfoPdf = pystencils::PackInfoPdfDoublePrecisionCUDA;
   using PackInfoVec = pystencils::PackInfoVecDoublePrecisionCUDA;
@@ -64,7 +63,6 @@ template <> struct KernelTrait<float, Arch::GPU> {
   using CollisionModelLeesEdwards =
       pystencils::CollideSweepSinglePrecisionLeesEdwardsCUDA;
   using StreamSweep = pystencils::StreamSweepSinglePrecisionCUDA;
-  using MomentumFluxSweep = pystencils::MomentumFluxSweepSinglePrecision;
   using InitialPDFsSetter = pystencils::InitialPDFsSetterSinglePrecisionCUDA;
   using PackInfoPdf = pystencils::PackInfoPdfSinglePrecisionCUDA;
   using PackInfoVec = pystencils::PackInfoVecSinglePrecisionCUDA;

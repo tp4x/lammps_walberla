@@ -643,6 +643,12 @@ add_library(espresso_cpp_flags INTERFACE)
 add_library(espresso::cpp_flags ALIAS espresso_cpp_flags)
 
 if(LAMMPS_BUILD_WITH_WALBERLA)
+if(WALBERLA_BUILD_WITH_CUDA)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  add_library(espresso_cuda_flags INTERFACE)
+  add_library(espresso::cuda_flags ALIAS espresso_cuda_flags)
+endif()
 add_subdirectory(
   "${CMAKE_SOURCE_DIR}/../src/walberla_bridge"
   "${CMAKE_BINARY_DIR}/walberla_bridge_build"
@@ -675,6 +681,10 @@ install(TARGETS espresso_utils
 # Keep the bridge's own LAMMPS_Targets export and BUILD/INSTALL_INTERFACE
 # changes in src/walberla_bridge/CMakeLists.txt.
 target_link_libraries(lammps PRIVATE espresso::walberla espresso_walberla_codegen)
+if(WALBERLA_BUILD_WITH_CUDA)
+  target_link_libraries(lammps PRIVATE espresso::walberla_cuda CUDA::cudart)
+  target_compile_definitions(lammps PRIVATE MULTIXSCALE_CUDA_BRIDGE)
+endif()
 target_include_directories(lammps PRIVATE
   "${walberla_SOURCE_DIR}/src"
   "${walberla_BINARY_DIR}/src"

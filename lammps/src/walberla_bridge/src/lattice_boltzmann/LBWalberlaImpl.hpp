@@ -46,7 +46,10 @@
 #include <mpi.h>
 
 #if defined(__CUDACC__)
+#include "eq_wall_cuda.h"
+#include "eq_interface_cuda.h"
 #include <gpu/AddGPUFieldToStorage.h>
+#include <gpu/FieldCopy.h>
 #include <gpu/HostFieldAllocator.h>
 #include <gpu/communication/MemcpyPackInfo.h>
 #include <gpu/communication/UniformGPUScheme.h>
@@ -331,6 +334,28 @@ protected:
   /** Flag for boundary cells. */
   FlagUID const Boundary_flag{"boundary"};
   bool m_has_boundaries{false};
+  const bool m_slit_y = std::getenv("MULTIXSCALE_SLIT_Y") != nullptr;
+  const bool m_conserve_slit_mass = std::getenv("MULTIXSCALE_CONSERVE_FACE_MASS") != nullptr;
+  SlitExteriorMass m_slit_exterior_mass{};
+  const bool m_right_extrapolation_outflow =
+      std::getenv("MULTIXSCALE_RIGHT_EXTRAPOLATION_OUTFLOW") != nullptr;
+  const bool m_right_characteristic_outflow =
+      std::getenv("MULTIXSCALE_RIGHT_CHARACTERISTIC_OUTFLOW") != nullptr;
+  const double m_right_sponge_strength = [] {
+    const char *value = std::getenv("MULTIXSCALE_RIGHT_SPONGE_STRENGTH");
+    if (!value) return 0.0;
+    char *end = nullptr;
+    const double strength = std::strtod(value, &end);
+    if (end == value || *end || !std::isfinite(strength) || strength < 0.0 || strength > 1.0)
+      throw std::runtime_error("Right sponge strength must be a fraction in [0,1]");
+    return strength;
+  }();
+  static constexpr int right_sponge_cells = 5;
+  struct OutletLinkHistory {
+    FloatType fluid{};
+    FloatType ghost{};
+  };
+  std::vector<std::array<OutletLinkHistory, 5>> m_right_outlet_history;
   uint64_t m_us_step{0}; // counts LBM steps for ultrasound piston phase
   std::string m_flow_mode{};
   double m_us_amplitude{0.05}, m_us_frequency{1.0 / 24.0}, m_shear_velocity{0.04};
@@ -545,6 +570,12 @@ public:
 #if defined(__CUDACC__)
     m_host_field_allocator =
         std::make_shared<gpu::HostFieldAllocator<FloatType>>();
+    if constexpr (Architecture == lbmpy::Arch::GPU) {
+      m_pdf_cpu_field_id = field::addToStorage<_PdfField>(
+          blocks, "pdfs_cpu", FloatType{0}, field::fzyx, n_ghost_layers, m_host_field_allocator);
+      m_vel_cpu_field_id = field::addToStorage<_VectorField>(
+          blocks, "vel_cpu", FloatType{0}, field::fzyx, n_ghost_layers, m_host_field_allocator);
+    }
 #endif
 
     // Initialize and register pdf field
@@ -686,6 +717,19 @@ void set_x_wall_velocity_field(double uy_xlo, double uy_xhi)
       if (gx < blockBB.xMin() || gx > blockBB.xMax())
         return;
 
+#if defined(__CUDACC__)
+      if constexpr (Architecture == lbmpy::Arch::GPU) {
+        const cell_idx_t x = gx - blockBB.xMin();
+        const CellInterval plane(x, 0, 0, x, cell_idx_c(velField->ySize()) - 1,
+                               cell_idx_c(velField->zSize()) - 1);
+        std::vector<FloatType> values(3 * plane.numCells(), FloatType{0});
+        for (std::size_t i = 1; i < values.size(); i += 3)
+          values[i] = FloatType_c(uy);
+        lbm::accessor::Vector::set(velField, values, plane);
+        return;
+      }
+#endif
+
       for (cell_idx_t gy = blockBB.yMin(); gy <= blockBB.yMax(); ++gy) {
         for (cell_idx_t gz = blockBB.zMin(); gz <= blockBB.zMax(); ++gz) {
 
@@ -705,22 +749,239 @@ void set_x_wall_velocity_field(double uy_xlo, double uy_xhi)
     };
 
     set_plane(gx_lo, uy_xlo);
-    set_plane(gx_hi, uy_xhi);
+    if (!use_right_open_outflow()) set_plane(gx_hi, uy_xhi);
   }
 
   m_pending_ghost_comm.set(GhostComm::VEL);
 }
 
 
+bool use_right_open_outflow() const {
+  return (m_right_extrapolation_outflow || m_right_characteristic_outflow) &&
+         m_flow_mode == "US";
+}
+
+void prepare_right_extrapolation_outflow() {
+  if constexpr (Architecture != lbmpy::Arch::CPU || !std::is_same_v<FloatType, double>) {
+    throw std::runtime_error("Right extrapolation outflow requires CPU double precision");
+  } else {
+    auto const &lattice = get_lattice();
+    auto const grid = lattice.get_grid_dimensions();
+    const bool initialize = m_us_step == 0;
+    // The stream sweep pulls from x+1 for directions with c_x=-1.
+    // Store lbmpy's two history values per incoming link. Its tangential
+    // offset is the source y/z of that link, at the last fluid plane.
+    const double c = 1.0 / std::sqrt(3.0);
+    for (auto &block : *lattice.get_blocks()) {
+      auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+      const auto offset = lattice.get_block_corner(block, true);
+      const int x = grid[0] - 1 - offset[0];
+      if (x != int(pdf->xSize()) - 1) continue;
+      if (m_right_outlet_history.empty())
+        m_right_outlet_history.resize(std::size_t(grid[1]) * grid[2]);
+      for (int y = 0; y < int(pdf->ySize()); ++y) {
+        for (int z = 0; z < int(pdf->zSize()); ++z) {
+          auto &history = m_right_outlet_history[
+              std::size_t(offset[1] + y) * grid[2] + offset[2] + z];
+          std::size_t link = 0;
+          for (uint_t q = 0; q < Stencil::Size; ++q) {
+            const auto direction = Stencil::dir[q];
+            if (stencil::cx[direction] != -1) continue;
+            auto &previous = history[link++];
+            const int global_y = offset[1] + y;
+            if (slit_solid_row(global_y, grid[1]) ||
+                slit_reflected_link(global_y, grid[1], direction)) continue;
+            const int sy = y - stencil::cy[direction];
+            const int sz = z - stencil::cz[direction];
+            const auto fluid = pdf->get(x, sy, sz, q);
+            if (initialize) previous = {fluid, fluid};
+            const auto incoming = c * previous.fluid + (1.0 - c) * previous.ghost;
+            pdf->get(x + 1, sy, sz, q) = incoming;
+            previous = {fluid, incoming};
+          }
+        }
+      }
+    }
+  }
+}
+
+void apply_right_characteristic_outflow() {
+  if constexpr (Architecture == lbmpy::Arch::CPU && std::is_same_v<FloatType, double>) {
+    auto const &lattice = get_lattice();
+    const auto grid = lattice.get_grid_dimensions();
+    const double cs = 1.0 / std::sqrt(3.0);
+    for (auto &block : *lattice.get_blocks()) {
+      auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+      const auto offset = lattice.get_block_corner(block, true);
+      const int x = grid[0] - 1 - offset[0];
+      if (x != int(pdf->xSize()) - 1) continue;
+      auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+      auto *force = block.template getData<VectorField>(m_last_applied_force_field_id);
+      for (int y = 0; y < int(pdf->ySize()); ++y) {
+        for (int z = 0; z < int(pdf->zSize()); ++z) {
+          double known = 0.0, outgoing = 0.0, incoming = 0.0;
+          for (uint_t q = 0; q < Stencil::Size; ++q) {
+            const int cx = stencil::cx[Stencil::dir[q]];
+            const double value = pdf->get(x, y, z, q);
+            if (cx < 0) incoming += value;
+            else {
+              known += value;
+              outgoing += cx * value;
+            }
+          }
+          // Linear LODI about rest with the incoming invariant fixed:
+          // c_s (rho - rho_ref) = j_x + F_x/2. The 14 known PDFs fix
+          // rho = known + S and raw j_x = outgoing - S.
+          const double target = (outgoing + 0.5 * force->get(x, y, z, 0) +
+                                 cs * (m_density - known)) / (1.0 + cs);
+          if (!(std::isfinite(target) && target > 0.0 && std::isfinite(incoming) && incoming > 0.0))
+            throw std::runtime_error("Invalid incoming PDF sum at the right characteristic outlet");
+          // Keep the relative incoming populations supplied by extrapolation.
+          const double scale = target / incoming;
+          for (uint_t q = 0; q < Stencil::Size; ++q)
+            if (stencil::cx[Stencil::dir[q]] < 0)
+              pdf->get(x, y, z, q) *= scale;
+          const Cell cell(x, y, z);
+          lbm::accessor::Vector::set(velocity, lbm::accessor::Velocity::get(pdf, force, cell), cell);
+        }
+      }
+    }
+  }
+}
+
+void apply_right_sponge() {
+  if constexpr (Architecture != lbmpy::Arch::CPU || !std::is_same_v<FloatType, double>) {
+    throw std::runtime_error("Right acoustic sponge requires CPU double precision");
+  } else {
+    auto const &lattice = get_lattice();
+    const int first = lattice.get_grid_dimensions()[0] - right_sponge_cells;
+    if (first < 1) throw std::runtime_error("Right sponge overlaps the left drive plane");
+    std::array<double, Stencil::Size> rest{};
+    for (uint_t q = 0; q < Stencil::Size; ++q) {
+      const auto dir = Stencil::dir[q];
+      const int speed2 = std::abs(stencil::cx[dir]) + std::abs(stencil::cy[dir]) +
+                         std::abs(stencil::cz[dir]);
+      rest[q] = m_density * (speed2 == 0 ? 1.0 / 3.0 :
+                            (speed2 == 1 ? 1.0 / 18.0 : 1.0 / 36.0));
+    }
+    for (auto &block : *lattice.get_blocks()) {
+      auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+      const auto offset = lattice.get_block_corner(block, true);
+      for (int x = std::max(0, first - offset[0]); x < int(pdf->xSize()); ++x) {
+        const double fraction = (offset[0] + x - first + 0.5) / right_sponge_cells;
+        const double damping = m_right_sponge_strength * 0.5 * (1.0 - std::cos(M_PI * fraction));
+        // Split the relaxation toward the reference equilibrium from collision.
+        // The blend damps both acoustic density and momentum perturbations.
+        for (int y = 0; y < int(pdf->ySize()); ++y)
+          for (int z = 0; z < int(pdf->zSize()); ++z)
+            for (uint_t q = 0; q < Stencil::Size; ++q) {
+              auto &value = pdf->get(x, y, z, q);
+              value += damping * (rest[q] - value);
+            }
+      }
+    }
+  }
+}
+
+// The boundary lies halfway between the first fluid row and the solid
+// padding row. Prepare the incoming link at its pull-stream source, after
+// halo exchange. Each link is written in the block of its fluid destination.
+bool slit_solid_row(int y, int ny) const {
+  return m_slit_y && (y == 0 || y == ny - 1);
+}
+
+bool slit_reflected_link(int y, int ny, stencil::Direction dir) const {
+  return m_slit_y && slit_solid_row(y - stencil::cy[dir], ny);
+}
+
+void prepare_slit_y_bounce_back() {
+  if constexpr (Architecture != lbmpy::Arch::CPU || !std::is_same_v<FloatType, double>) {
+    throw std::runtime_error("Slit y walls require CPU double precision");
+  } else {
+    auto const &lattice = get_lattice();
+    const int ny = lattice.get_grid_dimensions()[1];
+    for (auto &block : *lattice.get_blocks()) {
+      auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+      const int y_offset = lattice.get_block_corner(block, true)[1];
+      for (int global_y : {1, ny - 2}) {
+        const int y = global_y - y_offset;
+        if (y < 0 || y >= int(pdf->ySize())) continue;
+        for (uint_t q = 0; q < Stencil::Size; ++q) {
+          const auto dir = Stencil::dir[q];
+          if (!slit_reflected_link(global_y, ny, dir)) continue;
+          const auto reverse = Stencil::invDirIdx(dir);
+          for (int x = 0; x < int(pdf->xSize()); ++x)
+            for (int z = 0; z < int(pdf->zSize()); ++z)
+              pdf->get(x-stencil::cx[dir], y-stencil::cy[dir], z-stencil::cz[dir], q) =
+                  pdf->get(x, y, z, reverse);
+        }
+      }
+    }
+  }
+}
+
+void reset_slit_y_padding() {
+  if constexpr (Architecture == lbmpy::Arch::CPU && std::is_same_v<FloatType, double>) {
+    auto const &lattice = get_lattice();
+    const int ny = lattice.get_grid_dimensions()[1];
+    std::array<double, Stencil::Size> rest{};
+    for (uint_t q = 0; q < Stencil::Size; ++q) {
+      const auto dir = Stencil::dir[q];
+      const int speed2 = std::abs(stencil::cx[dir]) + std::abs(stencil::cy[dir]) +
+                         std::abs(stencil::cz[dir]);
+      rest[q] = m_density * (speed2 == 0 ? 1.0 / 3.0 :
+                            (speed2 == 1 ? 1.0 / 18.0 : 1.0 / 36.0));
+    }
+    for (auto &block : *lattice.get_blocks()) {
+      auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+      auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+      const int y_offset = lattice.get_block_corner(block, true)[1];
+      for (int global_y : {0, ny - 1}) {
+        const int y = global_y - y_offset;
+        if (y < 0 || y >= int(pdf->ySize())) continue;
+        for (int x = 0; x < int(pdf->xSize()); ++x)
+          for (int z = 0; z < int(pdf->zSize()); ++z) {
+            const Cell cell(x, y, z);
+            for (uint_t q = 0; q < Stencil::Size; ++q)
+              pdf->get(x, y, z, q) = rest[q];
+            lbm::accessor::Vector::set(velocity, Vector3<FloatType>{0, 0, 0}, cell);
+          }
+      }
+    }
+  }
+}
+
 void integrate_push_scheme() {
 
   auto const &blocks = get_lattice().get_blocks();
 
   integrate_reset_force(blocks);
+  const bool exterior_ledger = m_conserve_slit_mass && m_flow_mode == "US";
+  const int right_cut = get_lattice().get_grid_dimensions()[0] - 1;
+  std::array<double, 2> exterior_before{};
+  if (exterior_ledger) {
+    if (!m_slit_y || !m_right_extrapolation_outflow || m_right_characteristic_outflow ||
+        m_right_sponge_strength != 0.0 || right_cut < 2)
+      throw std::runtime_error("Conservative US slit requires extrapolation outflow without a sponge");
+    exterior_before = slit_reservoir_mass(1, right_cut);
+  }
+
   integrate_collide(blocks);
+  if (m_flow_mode == "US" && m_right_sponge_strength > 0.0) apply_right_sponge();
   m_pdf_streaming_communicator->communicate();
+  if (use_right_open_outflow()) prepare_right_extrapolation_outflow();
+  if (m_slit_y) prepare_slit_y_bounce_back();
 
   integrate_stream(blocks);
+  if (exterior_ledger) {
+    std::array<double, 2> left{}, right{};
+    streamed_momentum_flux(1, &left);
+    streamed_momentum_flux(right_cut, &right);
+    // Snapshot these links before any end-plane operator can edit the receiving PDFs.
+    m_slit_exterior_mass.from_interior = {left[1] - left[0], right[0] - right[1]};
+  }
+  if (m_right_characteristic_outflow && use_right_open_outflow())
+    apply_right_characteristic_outflow();
 
   const double U_lbu = m_shear_velocity;
 
@@ -781,7 +1042,7 @@ void integrate_push_scheme() {
     const auto us_grid =
         get_lattice().get_grid_dimensions();
 
-    for (int iy = 0; iy < us_grid[1]; ++iy) {
+    for (int iy = m_slit_y ? 1 : 0; iy < us_grid[1] - (m_slit_y ? 1 : 0); ++iy) {
 
       for (int iz = 0; iz < us_grid[2]; ++iz) {
 
@@ -825,6 +1086,12 @@ void integrate_push_scheme() {
   m_pending_ghost_comm.set(GhostComm::VEL);
   m_pending_ghost_comm.set(GhostComm::LAF);
 
+  if (m_slit_y) reset_slit_y_padding();
+  if (exterior_ledger) {
+    const auto after = slit_reservoir_mass(1, right_cut);
+    for (int side = 0; side < 2; ++side)
+      m_slit_exterior_mass.stock_change[side] = after[side] - exterior_before[side];
+  }
   ghost_communication_push_scheme();
 }
 
@@ -898,6 +1165,210 @@ void integrate() override
 
   integrate_vtk_writers();
 }
+
+  std::array<double, 3> streamed_momentum_flux(
+      int right_x, std::array<double, 2> *crossing_mass) const override {
+    if constexpr (Architecture != lbmpy::Arch::CPU) {
+      throw std::runtime_error("Streamed shear measurement requires the CPU bridge");
+    } else {
+      auto const grid = get_lattice().get_grid_dimensions();
+      if (right_x <= 0 || right_x >= grid[0] || has_lees_edwards_bc())
+        throw std::invalid_argument("Unsupported streamed shear measurement plane");
+
+      // Pull streaming leaves each crossing population in its destination.
+      // Sum owned cells only, including when the two planes lie on different ranks.
+      auto const &lattice = get_lattice();
+      std::array<double, 5> flux{};
+      for (auto &block : *lattice.get_blocks()) {
+        auto const *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        const auto corner = lattice.get_block_corner(block, true);
+        for (int cx : {-1, 1}) {
+          const int x = (cx > 0 ? right_x : right_x - 1) - corner[0];
+          if (x < 0 || x >= int(pdf->xSize())) continue;
+          for (uint_t q = 0; q < Stencil::Size; ++q) {
+            const auto direction = Stencil::dir[q];
+            if (stencil::cx[direction] != cx) continue;
+            double crossing = 0.0, reflected = 0.0;
+            for (int y = 0; y < int(pdf->ySize()); ++y) {
+              const int global_y = corner[1] + y;
+              if (slit_solid_row(global_y, grid[1])) continue;
+              double &sum = slit_reflected_link(global_y, grid[1], direction) ? reflected : crossing;
+              for (int z = 0; z < int(pdf->zSize()); ++z)
+                sum += pdf->get(x, y, z, q);
+            }
+            flux[0] += cx * stencil::cy[direction] * crossing;
+            flux[1] += cx * stencil::cz[direction] * crossing;
+            // Complete the face stress quadrature at the y walls. The
+            // reflected x-y trajectories touch the x face at the y wall
+            // and supply its wall-end contribution to Pxx. They carry no
+            // interdomain particle transfer and the impulse routine leaves
+            // their population unchanged.
+            flux[2] += crossing + reflected;
+            if (crossing_mass) flux[cx > 0 ? 3 : 4] += crossing;
+          }
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, flux.data(), crossing_mass ? 5 : 3,
+                    MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      if (crossing_mass) *crossing_mass = {flux[3], flux[4]};
+      const double area = double(grid[1] - (m_slit_y ? 2 : 0)) * grid[2];
+      return {flux[0] / area, flux[1] / area, flux[2] / area};
+    }
+  }
+
+  std::array<double, 3> impose_streamed_momentum_flux(
+      int right_x, int into_reservoir,
+      std::array<double, 3> const &flux_delta) override {
+    if constexpr (Architecture != lbmpy::Arch::CPU) {
+      throw std::runtime_error("Streamed shear constraint requires the CPU bridge");
+    } else {
+      auto const &lattice = get_lattice();
+      auto const grid = lattice.get_grid_dimensions();
+      const int destination = into_reservoir > 0 ? right_x : right_x - 1;
+      std::array<double, 3> applied{};
+      double min_pdf = std::numeric_limits<double>::infinity();
+
+      for (auto &block : *lattice.get_blocks()) {
+        auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        const auto offset = lattice.get_block_corner(block, true);
+        const int x = destination - offset[0];
+        if (x < 0 || x >= int(pdf->xSize())) continue;
+        auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+        auto *force = block.template getData<VectorField>(m_last_applied_force_field_id);
+        for (uint_t q = 0; q < Stencil::Size; ++q) {
+          const auto dir = Stencil::dir[q];
+          if (stencil::cx[dir] != into_reservoir) continue;
+          const int cy = stencil::cy[dir], cz = stencil::cz[dir];
+          if (cy == 0 && cz == 0 && flux_delta[2] == 0.0) continue;
+          // Opposite tangential directions on the same half range preserve
+          // mass and normal momentum while changing the signed shear flux.
+          for (int y = 0; y < int(pdf->ySize()); ++y) {
+            const int global_y = offset[1] + y;
+            if (slit_solid_row(global_y, grid[1]) ||
+                slit_reflected_link(global_y, grid[1], dir)) continue;
+            const bool adjacent_to_wall = m_slit_y && (global_y == 1 || global_y == grid[1] - 2);
+            // Near the wall only c_y=0 arrivals form a symmetric set.
+            // Sharing the normal correction among those three links avoids
+            // adding transverse momentum with an x-only traction.
+            const double normal_share = adjacent_to_wall
+                ? (cy == 0 ? flux_delta[2] / 3.0 : 0.0)
+                : flux_delta[2] / 5.0;
+            const double delta = 0.5 * into_reservoir *
+                                 (cy * flux_delta[0] + cz * flux_delta[1]) + normal_share;
+            for (int z = 0; z < int(pdf->zSize()); ++z) {
+              auto &population = pdf->get(x, y, z, q);
+              const double before = population;
+              population += delta;
+              min_pdf = std::min(min_pdf, double(population));
+              applied[0] += into_reservoir * cy * (population - before);
+              applied[1] += into_reservoir * cz * (population - before);
+              applied[2] += population - before;
+              if (flux_delta[2] != 0.0) {
+                // The normal impulse is an exchange between an incoming
+                // population and rest. The completed operation adds no mass.
+                pdf->get(x, y, z, 0) -= population - before;
+              }
+            }
+          }
+        }
+        for (int y = 0; y < int(pdf->ySize()); ++y) {
+          if (slit_solid_row(offset[1] + y, grid[1])) continue;
+          for (int z = 0; z < int(pdf->zSize()); ++z) {
+            min_pdf = std::min(min_pdf, double(pdf->get(x, y, z, 0)));
+            const Cell cell(x, y, z);
+            const auto u = lbm::accessor::Velocity::get(pdf, force, cell);
+            lbm::accessor::Vector::set(velocity, u, cell);
+          }
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &min_pdf, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+      if (!(min_pdf > 0.0))
+        throw std::runtime_error("Streamed momentum constraint produced a nonpositive population");
+      MPI_Allreduce(MPI_IN_PLACE, applied.data(), 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      for (auto &value : applied) value /= double(grid[1] - (m_slit_y ? 2 : 0)) * grid[2];
+      m_pending_ghost_comm.set(GhostComm::PDF);
+      m_pending_ghost_comm.set(GhostComm::VEL);
+      return applied;
+    }
+  }
+
+  std::array<double, 2> slit_reservoir_mass(int left_cut, int right_cut) const override {
+    if constexpr (Architecture != lbmpy::Arch::CPU) {
+      throw std::runtime_error("Slit mass control requires the CPU bridge");
+    } else {
+      const auto &lattice = get_lattice();
+      const auto grid = lattice.get_grid_dimensions();
+      std::array<double, 2> sums{};
+      for (auto &block : *lattice.get_blocks()) {
+        const auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        const auto offset = lattice.get_block_corner(block, true);
+        for (int x = 0; x < int(pdf->xSize()); ++x) {
+          const int global_x = offset[0] + x;
+          if (global_x >= left_cut && global_x < right_cut) continue;
+          auto &sum = sums[global_x < left_cut ? 0 : 1];
+          for (int y = 0; y < int(pdf->ySize()); ++y) {
+            if (slit_solid_row(offset[1] + y, grid[1])) continue;
+            for (int z = 0; z < int(pdf->zSize()); ++z)
+              for (uint_t q = 0; q < Stencil::Size; ++q) sum += pdf->get(x, y, z, q);
+          }
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, sums.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      return sums;
+    }
+  }
+
+  SlitExteriorMass slit_exterior_mass() const override {
+    return m_slit_exterior_mass;
+  }
+
+  double add_slit_rest_mass(int global_x, double mass) override {
+    if constexpr (Architecture != lbmpy::Arch::CPU) {
+      throw std::runtime_error("Slit mass control requires the CPU bridge");
+    } else {
+      const auto &lattice = get_lattice();
+      const auto grid = lattice.get_grid_dimensions();
+      const double share = mass / (double(grid[1] - 2) * grid[2]);
+      double applied = 0.0, minimum = std::numeric_limits<double>::infinity();
+      for (auto &block : *lattice.get_blocks()) {
+        auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        const auto offset = lattice.get_block_corner(block, true);
+        const int x = global_x - offset[0];
+        if (x < 0 || x >= int(pdf->xSize())) continue;
+        for (int y = 0; y < int(pdf->ySize()); ++y) {
+          if (slit_solid_row(offset[1] + y, grid[1])) continue;
+          for (int z = 0; z < int(pdf->zSize()); ++z)
+            minimum = std::min(minimum, double(pdf->get(x, y, z, 0)) + share);
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &minimum, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+      if (!(minimum > 0.0))
+        throw std::runtime_error("Slit mass correction would produce a nonpositive rest PDF");
+      for (auto &block : *lattice.get_blocks()) {
+        auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        const auto offset = lattice.get_block_corner(block, true);
+        const int x = global_x - offset[0];
+        if (x < 0 || x >= int(pdf->xSize())) continue;
+        auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+        const auto *force = block.template getData<VectorField>(m_last_applied_force_field_id);
+        for (int y = 0; y < int(pdf->ySize()); ++y) {
+          if (slit_solid_row(offset[1] + y, grid[1])) continue;
+          for (int z = 0; z < int(pdf->zSize()); ++z) {
+            auto &rest = pdf->get(x, y, z, 0);
+            const double before = rest;
+            rest += share;
+            applied += rest - before;
+            const Cell cell(x, y, z);
+            lbm::accessor::Vector::set(velocity, lbm::accessor::Velocity::get(pdf, force, cell), cell);
+          }
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &applied, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      m_pending_ghost_comm.set(GhostComm::PDF);
+      m_pending_ghost_comm.set(GhostComm::VEL);
+      return applied;
+    }
+  }
 
   void ghost_communication() override {
     if (m_pending_ghost_comm.any()) {
@@ -1079,12 +1550,24 @@ void integrate() override
     // Walk each owned block once and reuse its field pointers instead.
     for (auto &block : *lattice.get_blocks()) {
       auto const offset = lattice.get_block_corner(block, true);
-      auto pdf = block.template uncheckedFastGetData<PdfField>(m_pdf_field_id);
-      auto velocity = block.template uncheckedFastGetData<VectorField>(
-          m_velocity_field_id);
+      BlockDataID pdf_id = m_pdf_field_id;
+      BlockDataID velocity_id = m_velocity_field_id;
+#if defined(__CUDACC__)
+      if constexpr (Architecture == lbmpy::Arch::GPU) {
+        pdf_id = *m_pdf_cpu_field_id;
+        velocity_id = *m_vel_cpu_field_id;
+        gpu::fieldCpy(*block.template getData<_PdfField>(pdf_id),
+                      *block.template getData<PdfField>(m_pdf_field_id));
+        gpu::fieldCpy(*block.template getData<_VectorField>(velocity_id),
+                      *block.template getData<VectorField>(m_velocity_field_id));
+      }
+#endif
+      const auto *pdf = block.template uncheckedFastGetData<_PdfField>(pdf_id);
+      const auto *velocity = block.template uncheckedFastGetData<_VectorField>(velocity_id);
       for (cell_idx_t x = 0; x < cell_idx_c(pdf->xSize()); ++x) {
         const auto ix = static_cast<std::size_t>(offset[0] + x);
         for (cell_idx_t y = 0; y < cell_idx_c(pdf->ySize()); ++y) {
+          if (slit_solid_row(offset[1] + y, lattice.get_grid_dimensions()[1])) continue;
           for (cell_idx_t z = 0; z < cell_idx_c(pdf->zSize()); ++z) {
             const Cell cell(x, y, z);
             const double rho = double_c(lbm::accessor::Density::get(pdf, cell));
@@ -1535,10 +2018,7 @@ void integrate() override
 
 void apply_x_moving_wall_bc(double uy_xlo, double uy_xhi) override
 {
-  if constexpr (Architecture != lbmpy::Arch::CPU) {
-    throw std::runtime_error("apply_x_moving_wall_bc is only supported on CPU");
-  }
-  else if constexpr (!std::is_same_v<FloatType, double>) {
+  if constexpr (!std::is_same_v<FloatType, double>) {
     throw std::runtime_error("apply_x_moving_wall_bc requires double precision");
   }
   else {
@@ -1563,6 +2043,19 @@ void apply_x_moving_wall_bc(double uy_xlo, double uy_xhi) override
         gx - cell_idx_t(1), cell_idx_c(0),      cell_idx_c(0),
         gx - cell_idx_t(1), gy - cell_idx_t(1), gz - cell_idx_t(1));
 
+#if defined(__CUDACC__)
+    if constexpr (Architecture == lbmpy::Arch::GPU) {
+      for (auto &block : *blocks) {
+        const auto box = blocks->getBlockCellBB(block);
+        auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        if (box.xMin() == 0)
+          apply_eq_wall_cuda(*pdf, 0, false, uy_xlo);
+        if (box.xMax() == gx - 1 && !use_right_open_outflow())
+          apply_eq_wall_cuda(*pdf, cell_idx_c(pdf->xSize()) - 1, true, uy_xhi);
+      }
+    } else
+#endif
+    {
     pystencils::MovingWallVelocityBCSweepDoublePrecision xloKernel(
         m_pdf_field_id, 0, uy_xlo);
 
@@ -1573,12 +2066,196 @@ void apply_x_moving_wall_bc(double uy_xlo, double uy_xhi) override
       xloKernel.runOnCellInterval(
           blocks, xloWallCI, cell_idx_c(0), &block);
 
-      xhiKernel.runOnCellInterval(
-          blocks, xhiWallCI, cell_idx_c(0), &block);
+      if (!use_right_open_outflow())
+        xhiKernel.runOnCellInterval(blocks, xhiWallCI, cell_idx_c(0), &block);
+    }
     }
   }
 }
 
+
+FaceImpulse relax_face_velocity(
+    Utils::Vector3i const &lower, Utils::Vector3i const &upper,
+    double md_mass, double md_velocity, double fraction, int reservoir_direction,
+    bool paired_face, int component) override {
+  if constexpr (Architecture != lbmpy::Arch::CPU || !std::is_same_v<FloatType, double>) {
+    throw std::runtime_error("Face velocity relaxation requires CPU double precision");
+  } else {
+    const auto &lattice = get_lattice();
+    if (component < 0 || component > 2)
+      throw std::invalid_argument("Invalid face velocity component");
+    // Exchange only the two opposite axial populations along the selected
+    // component. They have identical raw second moments.
+    uint_t minus_index = Stencil::Size;
+    uint_t plus_index = Stencil::Size;
+    for (uint_t q = 0; q < Stencil::Size; ++q) {
+      const auto dir = Stencil::dir[q];
+      const std::array<int, 3> c{stencil::cx[dir], stencil::cy[dir], stencil::cz[dir]};
+      if (std::abs(c[0]) + std::abs(c[1]) + std::abs(c[2]) != 1) continue;
+      if (c[component] == -1) minus_index = q;
+      if (c[component] == 1) plus_index = q;
+    }
+    if (minus_index == Stencil::Size || plus_index == Stencil::Size)
+      throw std::runtime_error("Missing axial populations for face velocity relaxation");
+
+    auto visit_plane = [&](int shift, auto &&visit) {
+      for (auto &block : *lattice.get_blocks()) {
+        const auto offset = lattice.get_block_corner(block, true);
+        auto pdf = block.template getData<PdfField>(m_pdf_field_id);
+        auto velocity = block.template getData<VectorField>(m_velocity_field_id);
+        auto force = block.template getData<VectorField>(m_last_applied_force_field_id);
+        for (int x = std::max(0, lower[0] + shift - offset[0]);
+             x < std::min(int(pdf->xSize()), upper[0] + shift - offset[0]); ++x)
+          for (int y = std::max(0, lower[1] - offset[1]);
+               y < std::min(int(pdf->ySize()), upper[1] - offset[1]); ++y)
+            for (int z = std::max(0, lower[2] - offset[2]);
+                 z < std::min(int(pdf->zSize()), upper[2] - offset[2]); ++z) {
+              const Cell cell(x, y, z);
+              const auto rho = lbm::accessor::Density::get(pdf, cell);
+              const auto u = lbm::accessor::Velocity::get(pdf, force, cell);
+              visit(pdf, velocity, force, cell, rho, u[component]);
+            }
+      }
+    };
+    if (component == 0 && paired_face && std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION")) {
+      constexpr int max_planes = 6;
+      const int planes = reservoir_direction == -1 &&
+                                 std::getenv("MULTIXSCALE_WIDE_LEFT_FACE_RELAXATION")
+                             ? max_planes : 3;
+      std::array<double, max_planes> weights{};
+      for (int i = 0; i < planes; ++i)
+        weights[i] = static_cast<double>(planes - i) / planes;
+      const double face_response = 1.5 * weights[0] - 0.5 * weights[1];
+      const int far_shift = (planes - 1) * reservoir_direction;
+      if (std::abs(reservoir_direction) != 1 ||
+          lower[0] + far_shift <= 0 ||
+          upper[0] + far_shift >= get_lattice().get_grid_dimensions()[0])
+        throw std::runtime_error("Tapered normal relaxation stencil must stay clear of the outer wall");
+
+      std::array<double, max_planes> masses{}, momenta{};
+      std::array<double, 2> limits{std::numeric_limits<double>::infinity(),
+                                  std::numeric_limits<double>::infinity()};
+      int invalid = 0;
+      for (int i = 0; i < planes; ++i) {
+        visit_plane(i * reservoir_direction, [&](auto pdf, auto, auto, const Cell &cell,
+                                                 double rho, double u_component) {
+          const double minus = pdf->get(cell.x(), cell.y(), cell.z(), minus_index);
+          const double plus = pdf->get(cell.x(), cell.y(), cell.z(), plus_index);
+          if (!(rho > 0.0 && std::isfinite(rho) && std::isfinite(u_component) &&
+                minus > 0.0 && std::isfinite(minus) && plus > 0.0 && std::isfinite(plus))) {
+            invalid = 1;
+            return;
+          }
+          masses[i] += rho;
+          momenta[i] += rho * u_component;
+          limits[0] = std::min(limits[0], 1.98 * plus / (rho * weights[i]));
+          limits[1] = std::min(limits[1], 1.98 * minus / (rho * weights[i]));
+        });
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, masses.data(), planes, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, momenta.data(), planes, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, limits.data(), 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+      if (invalid || !std::all_of(masses.begin(), masses.begin() + planes, [](double m) { return m > 0.0 && std::isfinite(m); }))
+        throw std::runtime_error("Invalid LBM plane state before tapered normal relaxation");
+
+      FaceImpulse result{};
+      for (int i = 0; i < planes; ++i) result.mass += weights[i] * masses[i];
+      result.velocity_before = 1.5 * momenta[0] / masses[0] - 0.5 * momenta[1] / masses[1];
+      const double amplitude = fraction * (md_velocity - result.velocity_before) /
+                               (face_response + result.mass / md_mass);
+      result.requested = amplitude * result.mass;
+      // Clamp once so every cell sees the same taper even if a donor reaches its limit.
+      const double limited = std::clamp(amplitude, -limits[0], limits[1]);
+      result.min_axial_pdf = std::numeric_limits<double>::infinity();
+      for (int i = 0; i < planes; ++i) {
+        visit_plane(i * reservoir_direction, [&](auto pdf, auto velocity, auto force,
+                                                 const Cell &cell, double rho, double) {
+          auto &minus = pdf->get(cell.x(), cell.y(), cell.z(), minus_index);
+          auto &plus = pdf->get(cell.x(), cell.y(), cell.z(), plus_index);
+          const double exchange = 0.5 * rho * weights[i] * limited;
+          const double minus_before = minus;
+          const double plus_before = plus;
+          minus -= exchange;
+          plus += exchange;
+          result.applied += (plus - plus_before) - (minus - minus_before);
+          result.min_axial_pdf = std::min(result.min_axial_pdf, std::min(minus, plus));
+          lbm::accessor::Vector::set(velocity, lbm::accessor::Velocity::get(pdf, force, cell), cell);
+        });
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &result.applied, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, &result.min_axial_pdf, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+      result.face_velocity_change = face_response * limited;
+      if (reservoir_direction == -1) {
+        // Differentiate the quadratic through the first three plane means at the face.
+        result.left_face_derivative_after =
+            2 * momenta[0] / masses[0] - 3 * momenta[1] / masses[1] +
+            momenta[2] / masses[2] + (2 * weights[0] - 3 * weights[1] + weights[2]) * limited;
+      }
+      m_pending_ghost_comm.set(GhostComm::PDF);
+      m_pending_ghost_comm.set(GhostComm::VEL);
+      return result;
+    }
+    std::array<double, 3> state{}; // mass, selected momentum, invalid axial pairs
+    visit_plane(0, [&](auto pdf, auto, auto, const Cell &cell, double rho, double u_component) {
+      const auto minus = pdf->get(cell.x(), cell.y(), cell.z(), minus_index);
+      const auto plus = pdf->get(cell.x(), cell.y(), cell.z(), plus_index);
+      if (!(rho > 0.0 && std::isfinite(rho) && std::isfinite(u_component) &&
+            minus > 0.0 && std::isfinite(minus) && plus > 0.0 && std::isfinite(plus))) {
+        state[2] += 1.0;
+        return;
+      }
+      state[0] += rho;
+      state[1] += rho * u_component;
+    });
+    MPI_Allreduce(MPI_IN_PLACE, state.data(), 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if (state[2] != 0.0 || !(state[0] > 0.0))
+      throw std::runtime_error("Invalid LBM face state before normal velocity relaxation");
+
+    FaceImpulse result{};
+    result.mass = state[0];
+    result.velocity_before = state[1] / result.mass;
+    result.requested = fraction * (md_velocity - result.velocity_before) *
+                       (md_mass / (md_mass + result.mass)) * result.mass;
+    if (reservoir_direction != 0) {
+      std::array<double, 2> adjacent{};
+      visit_plane(reservoir_direction, [&](auto, auto, auto, const Cell &, double rho, double u_component) {
+        adjacent[0] += rho;
+        adjacent[1] += rho * u_component;
+      });
+      MPI_Allreduce(MPI_IN_PLACE, adjacent.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+      if (!(adjacent[0] > 0.0 && std::isfinite(adjacent[1])))
+        throw std::runtime_error("Invalid adjacent LB plane for velocity extrapolation");
+      // Centers at half and one-and-a-half cell widths from the face.
+      // Changing the first LB velocity changes the extrapolate by 1.5 du.
+      result.velocity_before = 1.5 * result.velocity_before - 0.5 * adjacent[1] / adjacent[0];
+      // A uniform reaction across both MD bins shifts their extrapolate by -J/Mmd.
+      const double inverse_mass = 1.5 / result.mass + (paired_face ? 1.0 / md_mass : 0.0);
+      result.requested = fraction * (md_velocity - result.velocity_before) / inverse_mass;
+    }
+    result.min_axial_pdf = std::numeric_limits<double>::infinity();
+    visit_plane(0, [&](auto pdf, auto velocity, auto force, const Cell &cell, double rho, double) {
+      auto &minus = pdf->get(cell.x(), cell.y(), cell.z(), minus_index);
+      auto &plus = pdf->get(cell.x(), cell.y(), cell.z(), plus_index);
+      // Leave a positive margin in the donor population. This pair has
+      // the same even moments, so only the selected momentum changes among moments up to degree two.
+      const double exchange = std::clamp(0.5 * result.requested * (rho / result.mass),
+                                         -0.99 * plus, 0.99 * minus);
+      const double minus_before = minus;
+      const double plus_before = plus;
+      minus -= exchange;
+      plus += exchange;
+      result.applied += (plus - plus_before) - (minus - minus_before);
+      result.min_axial_pdf = std::min(result.min_axial_pdf, std::min(minus, plus));
+      lbm::accessor::Vector::set(velocity, lbm::accessor::Velocity::get(pdf, force, cell), cell);
+    });
+    MPI_Allreduce(MPI_IN_PLACE, &result.applied, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &result.min_axial_pdf, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    m_pending_ghost_comm.set(GhostComm::PDF);
+    m_pending_ghost_comm.set(GhostComm::VEL);
+    return result;
+  }
+}
 
 void set_moment_tensors(Utils::Vector3i const &measure_lower,
                         Utils::Vector3i const &measure_upper,
@@ -1590,11 +2267,10 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
                         int64_t &num_interface_cells,
                         std::array<double,4> const &md_rho_momentum,
                         std::vector<double> const &md_third_moments,
-                        std::vector<double> const &md_fourth_moments) override
+                        std::vector<double> const &md_fourth_moments,
+                        std::array<double, 3> const *streamed_flux,
+                        bool share_normal_flux) override
 {
-  if constexpr (Architecture != lbmpy::Arch::CPU) {
-    throw std::runtime_error("set_moment_tensors is only supported on CPU");
-  }
   if constexpr (!std::is_same_v<FloatType, double>) {
     throw std::runtime_error("set_moment_tensors requires double precision");
   }
@@ -1615,6 +2291,7 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
     // during ultrasound, so both cases can share the same unforced preparation.
     const char *md_sound_speed = std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU");
     const bool acoustic = md_sound_speed && m_flow_mode == "US";
+    const bool second_order = std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") != nullptr;
     double c_md = 0.0;
     if (acoustic) {
       char *end = nullptr;
@@ -1649,6 +2326,69 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
     auto const &lattice = get_lattice();
     auto blocks = lattice.get_blocks();
 
+    bool native_interface = false;
+    BlockDataID pdf_id = m_pdf_field_id;
+#if defined(__CUDACC__)
+    std::vector<IBlock *> copy_back;
+    if constexpr (Architecture == lbmpy::Arch::GPU) {
+      if (m_flow_mode != "EQ" || m_slit_y || streamed_flux ||
+          std::getenv("MULTIXSCALE_POST_STREAM"))
+        throw std::runtime_error("GPU moment coupling supports default periodic-transverse EQ only");
+      native_interface = std::getenv("MULTIXSCALE_GPU_INTERFACE") != nullptr;
+      if (native_interface && (second_order || std::getenv("MULTIXSCALE_TRACE_HANDOFF") ||
+                               std::getenv("LB_COUPLING_DIAGNOSTICS")))
+        throw std::runtime_error("Native GPU face requires default EQ moments with face diagnostics disabled");
+      if (!native_interface) {
+      if (!m_pdf_cpu_field_id)
+        m_pdf_cpu_field_id = field::addToStorage<PdfFieldCpu>(
+            blocks, "pdfs_cpu", FloatType{0}, field::fzyx,
+            lattice.get_ghost_layers(), m_host_field_allocator);
+      pdf_id = *m_pdf_cpu_field_id;
+      const auto intersects = [](const CellInterval &box, const auto &lower, const auto &upper) {
+        return box.xMin() < upper[0] && box.xMax() >= lower[0] &&
+               box.yMin() < upper[1] && box.yMax() >= lower[1] &&
+               box.zMin() < upper[2] && box.zMax() >= lower[2];
+      };
+      for (auto &block : *blocks) {
+        const auto box = blocks->getBlockCellBB(block);
+        const bool apply = intersects(box, apply_lower, apply_upper);
+        if (apply || intersects(box, measure_lower, measure_upper)) {
+          auto *host = block.template getData<_PdfField>(pdf_id);
+          auto *device = block.template getData<PdfField>(m_pdf_field_id);
+          gpu::fieldCpy(*host, *device);
+        }
+        if (apply) copy_back.push_back(&block);
+      }
+      }
+    }
+#endif
+
+#if defined(__CUDACC__)
+    const auto local_interval = [&](const auto &block, const auto &lower, const auto &upper) {
+      const auto box = blocks->getBlockCellBB(block);
+      return CellInterval(
+          std::max(cell_idx_c(lower[0]), box.xMin()) - box.xMin(),
+          std::max(cell_idx_c(lower[1]), box.yMin()) - box.yMin(),
+          std::max(cell_idx_c(lower[2]), box.zMin()) - box.zMin(),
+          std::min(cell_idx_c(upper[0]) - 1, box.xMax()) - box.xMin(),
+          std::min(cell_idx_c(upper[1]) - 1, box.yMax()) - box.yMin(),
+          std::min(cell_idx_c(upper[2]) - 1, box.zMax()) - box.zMin());
+    };
+    if constexpr (Architecture == lbmpy::Arch::GPU) {
+      if (native_interface) {
+        for (auto &block : *blocks) {
+          const auto ci = local_interval(block, measure_lower, measure_upper);
+          if (ci.empty()) continue;
+          const auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+          const auto stress = measure_eq_face_cuda(*pdf, ci);
+          for (std::size_t i = 0; i < stress.size(); ++i)
+            lbm_stress_sum[i] += stress[i];
+          num_interface_cells += ci.numCells();
+        }
+      }
+    }
+#endif
+
     const int64_t globalNy = int64_t(get_lattice().get_grid_dimensions()[1]);
     const int64_t globalNz = int64_t(get_lattice().get_grid_dimensions()[2]);
     // The MD-LBM interface is periodic in y/z, as configured by LatticeWalberla.
@@ -1661,12 +2401,13 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
     //   and writes them to the moment field.  No accumulation or MD coupling.
     // -----------------------------------------------------------------------
     pystencils::MomentComputeSweepDoublePrecision k1(
-        m_pdf_field_id, m_moments_field_id);
+        pdf_id, m_moments_field_id);
 
+    if (!native_interface) {
     for (auto &block : *blocks) {
       auto const block_offset = lattice.get_block_corner(block, true);
 
-      auto pdf_field    = block.template getData<PdfField>(m_pdf_field_id);
+      auto pdf_field    = block.template getData<_PdfField>(pdf_id);
 
       const int bx = int(pdf_field->xSize());
       const int by = int(pdf_field->ySize());
@@ -1747,6 +2488,7 @@ void set_moment_tensors(Utils::Vector3i const &measure_lower,
         }
       }
     } // end Loop 1b
+    }
 
     // -----------------------------------------------------------------------
     // MPI REDUCTION — gather lbm_stress_sum and num_interface_cells globally.
@@ -1807,7 +2549,8 @@ const double md_pxy_corr = md_pxy_full;
 const double md_pxz_corr = md_pxz_full;
 const double md_pyz_corr = md_pyz_full;
 
-double m4_target = 0.5 * (lbm_pxx_measured + md_pxx_corr);
+const double lb_xx = share_normal_flux ? (*streamed_flux)[2] : lbm_pxx_measured;
+double m4_target = 0.5 * (lb_xx + md_pxx_corr);
 double acoustic_ux = 0.0;
 if (acoustic) {
   // *** multixscale: preserve the outgoing acoustic characteristics, with
@@ -1833,8 +2576,10 @@ if (acoustic) {
 const double m5_target = 0.5 * (lbm_pyy_measured + md_pyy_corr);
 const double m6_target = 0.5 * (lbm_pzz_measured + md_pzz_corr);
 
-const double m7_target = 0.5 * (lbm_pxy_measured + md_pxy_corr);
-const double m8_target = 0.5 * (lbm_pxz_measured + md_pxz_corr);
+const double lb_xy = streamed_flux && !share_normal_flux ? (*streamed_flux)[0] : lbm_pxy_measured;
+const double lb_xz = streamed_flux && !share_normal_flux ? (*streamed_flux)[1] : lbm_pxz_measured;
+const double m7_target = 0.5 * (lb_xy + md_pxy_corr);
+const double m8_target = 0.5 * (lb_xz + md_pxz_corr);
 const double m9_target = 0.5 * (lbm_pyz_measured + md_pyz_corr);
 
 const double rho = std::max(md_rho_momentum[0], 1.0e-14);
@@ -1862,9 +2607,27 @@ const double m17_target =
       lbm_stress_sum[3] = m7_target;
       lbm_stress_sum[4] = m8_target;
 
+#if defined(__CUDACC__)
+      if constexpr (Architecture == lbmpy::Arch::GPU) {
+        if (native_interface) {
+          const std::array<double, 5> targets{m4_target, m7_target, m8_target, m16_target, m17_target};
+          for (auto &block : *blocks) {
+            const auto ci = local_interval(block, apply_lower, apply_upper);
+            if (ci.empty()) continue;
+            auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+            reconstruct_eq_face_cuda(*pdf, ci, boundaryFlag == 1, targets);
+          }
+          m_pending_ghost_comm.set(GhostComm::PDF);
+          m_pending_ghost_comm.set(GhostComm::VEL);
+          return;
+        }
+      }
+#endif
+
 
       for (auto &block : *blocks) {
         auto const block_offset = lattice.get_block_corner(block, true);
+        const auto *pdf_field = block.template getData<_PdfField>(pdf_id);
         auto mom_field = block.template getData<field::GhostLayerField<double, 19>>(
                              m_moments_field_id);
 
@@ -1889,12 +2652,35 @@ const double m17_target =
                                 ap_min[2] < ap_max[2]);
         if (!has_apply) continue;
 
+        if (second_order) {
+          const CellInterval apply_cells(
+              cell_idx_c(ap_min[0]), cell_idx_c(ap_min[1]), cell_idx_c(ap_min[2]),
+              cell_idx_c(ap_max[0] - 1), cell_idx_c(ap_max[1] - 1),
+              cell_idx_c(ap_max[2] - 1));
+          k1.runOnCellInterval(blocks, apply_cells, cell_idx_t{0}, &block);
+        }
+
         for (int gx = ap_min[0]; gx < ap_max[0]; ++gx) {
           for (int gy = ap_min[1]; gy < ap_max[1]; ++gy) {
             for (int gz = ap_min[2]; gz < ap_max[2]; ++gz) {
               const auto lx = gx - block_offset[0];
               const auto ly = gy - block_offset[1];
               const auto lz = gz - block_offset[2];
+              double target16 = m16_target;
+              double target17 = m17_target;
+              if (second_order) {
+                // Reis Table 2 groups each transverse diagonal second
+                // moment with its mixed fourth moment. Their difference
+                // comes entirely from c_x=0 PDFs, which the solve preserves.
+                // This identity holds for either sign of the face normal.
+                const double unchanged_yy = mom_field->get(lx, ly, lz, 5) -
+                                            mom_field->get(lx, ly, lz, 16);
+                const double unchanged_zz = mom_field->get(lx, ly, lz, 6) -
+                                            mom_field->get(lx, ly, lz, 17);
+                target16 = m5_target - unchanged_yy;
+                target17 = m6_target - unchanged_zz;
+              }
+
                 mom_field->get(lx, ly, lz, 0) = rho;
                 mom_field->get(lx, ly, lz, 1) = jx;
                 mom_field->get(lx, ly, lz, 2) = jy;
@@ -1903,13 +2689,35 @@ const double m17_target =
                 mom_field->get(lx, ly, lz, 4) = m4_target;
                 mom_field->get(lx, ly, lz, 5) = m5_target;
                 mom_field->get(lx, ly, lz, 6) = m6_target;
-                mom_field->get(lx, ly, lz, 7) = m7_target;
+                double target_xy = m7_target;
+                if (m_slit_y && (gy == 1 || gy == globalNy - 2)) {
+                  // A diagonal pull at the intersection of the slit wall and
+                  // the coupling plane is a y-wall reflection, not an x
+                  // arrival. Choose the Pxy row so the unchanged generated
+                  // five-link solve reproduces its already-reflected PDF.
+                  const int incoming_x = boundaryFlag == 0 ? -1 : 1;
+                  const int reflected_y = gy == 1 ? 1 : -1;
+                  double known_xy = 0.0, known_xxyy = 0.0, reflected = 0.0;
+                  for (uint_t q = 0; q < Stencil::Size; ++q) {
+                    const auto direction = Stencil::dir[q];
+                    const int cx = stencil::cx[direction], cy = stencil::cy[direction];
+                    const double value = pdf_field->get(lx, ly, lz, q);
+                    if (cx == incoming_x && cy == reflected_y) reflected = value;
+                    else if (cx != incoming_x) {
+                      known_xy += cx * cy * value;
+                      known_xxyy += cx * cx * cy * cy * value;
+                    }
+                  }
+                  target_xy = known_xy + incoming_x * reflected_y *
+                      (2.0 * reflected - (target16 - known_xxyy));
+                }
+                mom_field->get(lx, ly, lz, 7) = target_xy;
                 mom_field->get(lx, ly, lz, 8) = m8_target;
                 mom_field->get(lx, ly, lz, 9) = m9_target;
 
                 mom_field->get(lx, ly, lz, 15) = m15_target;
-                mom_field->get(lx, ly, lz, 16) = m16_target;
-                mom_field->get(lx, ly, lz, 17) = m17_target;
+                mom_field->get(lx, ly, lz, 16) = target16;
+                mom_field->get(lx, ly, lz, 17) = target17;
             }
           }
         }
@@ -1921,21 +2729,27 @@ const double m17_target =
       // S_xxyy and S_xxzz with five reconstructed incoming PDFs.
       // -----------------------------------------------------------------------
       pystencils::PdfReconstructionSweepDoublePrecision k2(
-          m_pdf_field_id, m_moments_field_id, boundaryFlag);
+          pdf_id, m_moments_field_id, boundaryFlag);
 
       // Opt-in diagnostics only: do not constrain density or clip populations.
       // Local mass changes are incoming flux, not a full-domain mass residual.
-      const bool diagnose_face = acoustic || std::getenv("LB_COUPLING_DIAGNOSTICS") != nullptr;
+      const bool trace_handoff = std::getenv("MULTIXSCALE_TRACE_HANDOFF") != nullptr;
+      const bool diagnose_face = acoustic || trace_handoff ||
+                                 std::getenv("LB_COUPLING_DIAGNOSTICS") != nullptr;
       const bool post_stream = std::getenv("MULTIXSCALE_POST_STREAM") != nullptr;
       std::array<double, 3> face_sums{}; // cells, mass before, mass after
+      const double no_pdf = std::numeric_limits<double>::infinity();
+      std::array<double, 3> slit_min_pdf{{no_pdf, no_pdf, no_pdf}};
       double face_min_pdf = std::numeric_limits<double>::infinity();
       double face_max_residual = 0.0;
       double face_max_ux_error = 0.0;
+      std::array<double, 2> achieved_shear{};
+
 
       for (auto &block : *blocks) {
         auto const block_offset = lattice.get_block_corner(block, true);
 
-        auto pdf_field = block.template getData<PdfField>(m_pdf_field_id);
+        auto pdf_field = block.template getData<_PdfField>(pdf_id);
 
         const int bx = int(pdf_field->xSize());
         const int by = int(pdf_field->ySize());
@@ -1979,6 +2793,7 @@ const double m17_target =
                                globalNy, globalNz, useYZBoundaryEdges);
           // *** multixscale: the stream sweep populated the velocity cache
           // before the face was reconstructed. Refresh only the cache.
+          if constexpr (Architecture == lbmpy::Arch::CPU) {
           if (post_stream) {
             auto velocity = block.template getData<VectorField>(m_velocity_field_id);
             auto force = block.template getData<VectorField>(m_last_applied_force_field_id);
@@ -2004,6 +2819,7 @@ const double m17_target =
                   lbm::accessor::Vector::set(velocity, u, cell);
                 }
           }
+          }
           if (diagnose_face) {
             // Targets are no longer needed on these cells. Reuse the forward
             // transform to measure achieved moments without touching PDFs.
@@ -2018,15 +2834,31 @@ const double m17_target =
                   const auto pop = lbm::accessor::Population::get(pdf_field, cell);
                   for (uint_t q = 0; q < Stencil::Size; ++q) {
                     const double value = double_c(pop[q]);
+                    if (m_slit_y) {
+                      const auto direction = Stencil::dir[q];
+                      const int incoming_x = boundaryFlag == 0 ? -1 : 1;
+                      const int kind = (y != 1 && y != globalNy - 2) ? 0 :
+                          (stencil::cx[direction] == incoming_x &&
+                           slit_reflected_link(y, int(globalNy), direction) ? 2 : 1);
+                      slit_min_pdf[kind] = std::isfinite(value)
+                          ? std::min(slit_min_pdf[kind], value) : -no_pdf;
+                    }
                     face_sums[2] += value;
                     face_min_pdf = std::isfinite(value)
                         ? std::min(face_min_pdf, value)
                         : -std::numeric_limits<double>::infinity();
                   }
-                  const std::array<int, 5> rows{{4, 7, 8, 16, 17}};
+                  if (trace_handoff) {
+                    achieved_shear[0] += achieved->get(cell.x(), cell.y(), cell.z(), 7);
+                    achieved_shear[1] += achieved->get(cell.x(), cell.y(), cell.z(), 8);
+                  }
+                  const std::array<int, 5> rows{{4, 7, 8,
+                      second_order ? 5 : 16, second_order ? 6 : 17}};
                   const std::array<double, 5> targets{{m4_target, m7_target, m8_target,
-                                                       m16_target, m17_target}};
+                        second_order ? m5_target : m16_target,
+                      second_order ? m6_target : m17_target}};
                   for (size_t q = 0; q < rows.size(); ++q) {
+                    if (rows[q] == 7 && m_slit_y && (y == 1 || y == globalNy - 2)) continue;
                     const double residual = std::abs(achieved->get(
                         cell.x(), cell.y(), cell.z(), rows[q]) - targets[q]);
                     face_max_residual = std::isfinite(residual)
@@ -2048,6 +2880,29 @@ const double m17_target =
         }
         int rank;
         MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        if (trace_handoff) {
+          MPI_Allreduce(MPI_IN_PLACE, achieved_shear.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+          if (rank == 0) {
+            std::ofstream trace("LBM_ShearTarget.out", std::ios::app);
+            trace.precision(17);
+            trace << boundaryFlag
+                  << ' ' << lbm_pxy_measured << ' ' << md_pxy_full
+                  << ' ' << m7_target << ' ' << achieved_shear[0] / sums[0]
+                  << ' ' << lbm_pxz_measured << ' ' << md_pxz_full
+                  << ' ' << m8_target << ' ' << achieved_shear[1] / sums[0] << '\n';
+          }
+        }
+        if (m_slit_y) {
+          MPI_Allreduce(MPI_IN_PLACE, slit_min_pdf.data(), 3, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+          if (rank == 0) {
+            // Face, minimum on interior rows, minimum on adjacent rows
+            // excluding the preserved diagonal, and its minimum.
+            std::ofstream log("LBM_SlitFacePdf.out", std::ios::app);
+            log.precision(17);
+            log << boundaryFlag << ' ' << slit_min_pdf[0] << ' '
+                << slit_min_pdf[1] << ' ' << slit_min_pdf[2] << '\n';
+          }
+        }
         if (rank == 0) {
           if (acoustic) {
             std::ofstream acoustic_log("LBM_AcousticInterface.out", std::ios::app);
@@ -2067,6 +2922,15 @@ const double m17_target =
       }
     }
 
+#if defined(__CUDACC__)
+    if constexpr (Architecture == lbmpy::Arch::GPU) {
+      for (auto *block : copy_back) {
+        auto *host = block->template getData<_PdfField>(pdf_id);
+        auto *device = block->template getData<PdfField>(m_pdf_field_id);
+        gpu::fieldCpy(*device, *host);
+      }
+    }
+#endif
     m_pending_ghost_comm.set(GhostComm::PDF);
     m_pending_ghost_comm.set(GhostComm::VEL);
   }

@@ -17,6 +17,7 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_wlblmp.h"
+#include "coupling_profile.h"
 
 #include "atom.h"
 #include "error.h"
@@ -28,6 +29,10 @@
 #include "compute.h"
 #include "region_block.h"
 #include "tests_common_lb.hpp"
+#ifdef MULTIXSCALE_CUDA_BRIDGE
+#include <walberla_bridge/lattice_boltzmann/lb_walberla_init.hpp>
+#include <cstdlib>
+#endif
 #include <walberla_bridge/LatticeWalberla.hpp>
 #include <walberla_bridge/lattice_boltzmann/LBWalberlaBase.hpp>
 #include <walberla_bridge/lattice_boltzmann/lb_walberla_init.hpp>
@@ -88,7 +93,90 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
       !std::isfinite(lbm_density) || lbm_density <= 0.0 ||
       !std::isfinite(rho_md_ref) || rho_md_ref <= 0.0)
     error->all(FLERR, "Fix wlblmp requires positive finite density, spacing and coupling interval");
-  pxxL_to_obmd = pxxR_to_obmd = (rho_md_ref / 3.0) *
+  const char *relaxation = std::getenv("MULTIXSCALE_NORMAL_RELAXATION");
+  if (const char *continuum = std::getenv("MULTIXSCALE_BUSCALIONI_NORMAL_RELAXATION")) {
+    if (relaxation) error->all(FLERR, "Select only one normal velocity relaxation mode");
+    relaxation = continuum;
+    continuum_relaxation = true;
+  }
+  if (const char *paired = std::getenv("MULTIXSCALE_PAIRED_FACE_RELAXATION")) {
+    if (relaxation) error->all(FLERR, "Select only one normal velocity relaxation mode");
+    relaxation = paired;
+    paired_face_relaxation = true;
+  }
+  if (relaxation) {
+    char *end = nullptr;
+    velocity_relaxation = std::strtod(relaxation, &end);
+    if (end == relaxation || *end || !std::isfinite(velocity_relaxation) ||
+        velocity_relaxation < 0.0)
+      error->all(FLERR, "Normal velocity relaxation must be finite and nonnegative");
+    if (paired_face_relaxation) {
+      // For an unclipped update the remaining face gap is (1 - gain) times
+      // the previous gap. Over-relaxation must still shrink its magnitude.
+      if (velocity_relaxation >= 2.0)
+        error->all(FLERR, "Paired face velocity relaxation gain must be in [0,2)");
+    } else if (velocity_relaxation > 1.0) {
+      error->all(FLERR, "Normal velocity relaxation must be a fraction in [0,1]");
+    }
+    if (velocity_relaxation > 0.0 &&
+        (!std::getenv("MULTIXSCALE_POST_STREAM") || std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU")))
+      error->all(FLERR, "Normal velocity relaxation requires post-stream coupling without the characteristic option");
+    if (velocity_relaxation > 0.0 &&
+        (leftMDS_reg->extent_xhi > rightMDS_reg->extent_xlo ||
+         leftinterface_reg->extent_xhi > rightinterface_reg->extent_xlo))
+      error->all(FLERR, "Normal velocity relaxation requires disjoint left and right slabs");
+  }
+  if (const char *gain = std::getenv("MULTIXSCALE_LEFT_GRADIENT_RELAXATION")) {
+    char *end = nullptr;
+    gradient_relaxation = std::strtod(gain, &end);
+    if (end == gain || *end || !std::isfinite(gradient_relaxation) ||
+        gradient_relaxation < 0 || gradient_relaxation > 1)
+      error->all(FLERR, "Left gradient relaxation gain must be in [0,1]");
+    if (gradient_relaxation > 0 && (!paired_face_relaxation || velocity_relaxation <= 0 ||
+        !std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION") ||
+        !std::getenv("MULTIXSCALE_TAPER_LEFT_MD_RELAXATION") ||
+        std::getenv("MULTIXSCALE_COSINE_LEFT_MD_RELAXATION") ||
+        std::getenv("MULTIXSCALE_RELAXATION_VIA_OBMD")))
+      error->all(FLERR, "Left gradient relaxation requires paired normal feedback with four-bin MD taper");
+  }
+  if (const char *gain = std::getenv("MULTIXSCALE_TANGENTIAL_RELAXATION")) {
+    char *end = nullptr;
+    tangential_relaxation = std::strtod(gain, &end);
+    if (end == gain || *end || !std::isfinite(tangential_relaxation) ||
+        tangential_relaxation < 0.0 || tangential_relaxation > 1.0)
+      error->all(FLERR, "Tangential velocity relaxation gain must be in [0,1]");
+  }
+  shear_normal_relaxation = std::getenv("MULTIXSCALE_SHEAR_NORMAL_RELAXATION") != nullptr;
+  if (shear_normal_relaxation &&
+      (flow_mode != "shear" || !paired_face_relaxation || velocity_relaxation <= 0.0))
+    error->all(FLERR, "Shear normal relaxation requires shear mode and positive paired face gain");
+  relaxation_via_obmd = std::getenv("MULTIXSCALE_RELAXATION_VIA_OBMD") != nullptr;
+  if (relaxation_via_obmd &&
+      (flow_mode != "shear" || !(shear_normal_relaxation || tangential_relaxation_active())))
+    error->all(FLERR, "OBMD relaxation routing requires paired relaxation in shear mode");
+  if (tangential_relaxation_active() || shear_normal_relaxation) {
+    if (!std::getenv("MULTIXSCALE_POST_STREAM"))
+      error->all(FLERR, "Shear velocity relaxation requires post-stream coupling");
+    const double tol = 1e-8 * dx;
+    if (leftMDS_reg->extent_xhi > rightMDS_reg->extent_xlo ||
+        std::abs(leftMDS_reg->extent_xhi - leftMDS_reg->extent_xlo - 2 * dx) > tol ||
+        std::abs(rightMDS_reg->extent_xhi - rightMDS_reg->extent_xlo - 2 * dx) > tol ||
+        leftinterface_reg->extent_xlo - domain->boxlo[0] < 2 * dx - tol ||
+        domain->boxhi[0] - rightinterface_reg->extent_xhi < 2 * dx - tol)
+      error->all(FLERR, "Shear relaxation requires disjoint two-cell MD slabs and LB neighbors clear of the walls");
+  }
+  if (((continuum_relaxation || paired_face_relaxation) && velocity_relaxation > 0.0) ||
+      tangential_relaxation_active()) {
+    const double tol = 1e-8 * dx;
+    if (std::abs(leftMDS_reg->extent_xlo - leftinterface_reg->extent_xhi) > tol ||
+        std::abs(rightMDS_reg->extent_xhi - rightinterface_reg->extent_xlo) > tol ||
+        std::abs(leftinterface_reg->extent_xhi - leftinterface_reg->extent_xlo - dx) > tol ||
+        std::abs(rightinterface_reg->extent_xhi - rightinterface_reg->extent_xlo - dx) > tol ||
+        leftinterface_reg->extent_xlo - domain->boxlo[0] < dx - tol ||
+        domain->boxhi[0] - rightinterface_reg->extent_xhi < dx - tol)
+      error->all(FLERR, "Face extrapolation requires adjacent MD sampling slabs and one-cell LB faces with interior neighbors");
+  }
+  pxxL_to_obmd = pxxR_to_obmd = pressure_offset_md + (rho_md_ref / 3.0) *
       std::pow(dx / (nevery * update->dt), 2.0);
 
   double lx = domain->boxhi[0] - domain->boxlo[0];
@@ -179,6 +267,24 @@ mdR_hi = pos_to_cell_hi(Vector3d{
     rightMDS_reg->extent_yhi,
     rightMDS_reg->extent_zhi});
  
+  if (std::getenv("MULTIXSCALE_SLIT_Y")) {
+    if (domain->xperiodic || domain->yperiodic || !domain->zperiodic || gy < 5 ||
+        (flow_mode != "EQ" && flow_mode != "US") ||
+        !std::getenv("MULTIXSCALE_POST_STREAM") ||
+        std::getenv("MULTIXSCALE_RIGHT_CHARACTERISTIC_OUTFLOW") ||
+        std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU"))
+      error->all(FLERR, "LBM slit requires nonperiodic x/y, periodic z, post-stream EQ or US");
+
+    for (const Region *region : {leftinterface_reg, rightinterface_reg, leftMDS_reg, rightMDS_reg}) {
+      const double tol = 1.0e-8 * dx;
+      if (std::abs(region->extent_ylo - (domain->boxlo[1] + dx)) > tol ||
+          std::abs(region->extent_yhi - (domain->boxhi[1] - dx)) > tol ||
+          std::abs(region->extent_zlo - domain->boxlo[2]) > tol ||
+          std::abs(region->extent_zhi - domain->boxhi[2]) > tol)
+        error->all(FLERR, "LBM slit regions must cover the fluid y-z cross section");
+    }
+  }
+
   params.seed = lbm_seed;
   params.kT = lbm_kbt;
   params.viscosity = lbm_viscosity;
@@ -220,8 +326,27 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   
   params.lattice = std::make_shared<LatticeWalberla>(params.grid_dimensions, mpi_shape, mpi_shape, 2u, &processIdMap);  
   
+  if (gpu_backend && (flow_mode != "EQ" || vtk_output ||
+                      std::getenv("MULTIXSCALE_SLIT_Y") ||
+                      std::getenv("MULTIXSCALE_POST_STREAM")))
+    error->all(FLERR, "Fix wlblmp backend gpu requires default EQ with vtk no");
+#ifndef MULTIXSCALE_CUDA_BRIDGE
+  if (gpu_backend)
+    error->all(FLERR, "Fix wlblmp backend gpu requires a CUDA waLBerla build");
+#endif
   gen = thermalized_lbs();
-  lb = gen[0](params);
+  #ifdef MULTIXSCALE_CUDA_BRIDGE
+  if (gpu_backend) {
+    set_device_id_per_rank();
+    lb = new_lb_walberla_gpu(params.lattice, params.viscosity, params.density, false);
+    lb->set_collision_model(params.kT, params.seed);
+    lb->ghost_communication();
+    if (comm->me == 0) utils::logmesg(lmp, "waLBerla CUDA backend selected\n");
+  } else
+#endif
+  {
+    lb = gen[0](params);
+  }
 
   lb->set_flow_mode(flow_mode);
   const double lb_time = nevery * update->dt;
@@ -287,6 +412,7 @@ int FixWLBLMP::setmask()
   int mask = 0;
   mask |= POST_FORCE;
   mask |= END_OF_STEP;
+  mask |= POST_RUN;
   return mask;
 }
 
@@ -294,6 +420,8 @@ int FixWLBLMP::setmask()
 
 void FixWLBLMP::init()
 {
+  if (!CouplingProfile::settings().valid)
+    error->all(FLERR, "Invalid MULTIXSCALE_PROFILE_START or MULTIXSCALE_PROFILE_STOP window");
   if (comm->me == 0) {
     auto blocks = params.lattice->get_blocks();
     std::cout << "Number of blocks: " << blocks->size() << "\n";
@@ -387,6 +515,8 @@ void FixWLBLMP::setup(int /*vflag*/)
 int FixWLBLMP::modify_param(int narg, char **arg)
 {
   if (strcmp(arg[0], "start_ultrasound") != 0) return 0;
+  if (gpu_backend)
+    error->all(FLERR, "start_ultrasound requires fix wlblmp backend cpu");
   if (narg < 3 || flow_mode != "EQ" || update->ntimestep % nevery != 0)
     error->all(FLERR, "start_ultrasound requires EQ mode, an LB update step, amplitude and frequency");
 
@@ -408,13 +538,254 @@ int FixWLBLMP::modify_param(int narg, char **arg)
   return 3;
 }
 
+void FixWLBLMP::post_run()
+{
+  if (!CouplingProfile::write_report(world, comm->me))
+    error->one(FLERR, "Could not write coupling_profile.csv");
+}
+
+void FixWLBLMP::communicate_lb_ghosts()
+{
+  const CouplingProfile::Scope timer(CouplingProfile::LB_HALO_EXTERNAL, update->ntimestep);
+  lb->ghost_communication();
+}
+
+void FixWLBLMP::integrate_lb()
+{
+  const CouplingProfile::Scope timer(CouplingProfile::LB_INTEGRATE, update->ntimestep);
+  lb->integrate();
+}
+
 void FixWLBLMP::end_of_step()
 {
-  // Schedule the next coupling step.  end_of_step() is only called
-  // every nevery steps (gated by Modify::end_of_step()), so this
-  // always points to the next coupling step.
+  const CouplingProfile::Scope timer(CouplingProfile::MDLBM_END_OF_STEP, update->ntimestep);
+  if (velocity_relaxation_active() && continuum_relaxation)
+    sample_relaxation_velocity(0);
+  // Modify schedules this callback using Fix::nevery. The coupling
+  // stride lives in FixWLBLMP, so gate the impulse explicitly.
+  const bool normal = velocity_relaxation_active();
+  const bool tangential = tangential_relaxation_active();
+  if (update->ntimestep % nevery == 0 && (normal || tangential)) {
+    if (normal) {
+      if (paired_face_relaxation) sample_relaxation_velocity(0);
+      relax_interface_velocity(0);
+    }
+    if (tangential) {
+      for (int component : {1, 2}) {
+        sample_relaxation_velocity(component);
+        relax_interface_velocity(component);
+      }
+    }
+    communicate_lb_ghosts();
+    output();
+  }
+  // Keep the existing compute scheduling for the stress sampler.
   modify->addstep_compute_all(update->ntimestep + nevery);
 }
+
+void FixWLBLMP::sample_relaxation_velocity(int component)
+{
+  const CouplingProfile::Scope timer(CouplingProfile::RELAXATION_SAMPLE, update->ntimestep);
+  Region *slabs[2] = {leftMDS_reg, rightMDS_reg};
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (!(atom->mask[i] & groupbit)) continue;
+    const auto *x = atom->x[i];
+    const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+    for (int side = 0; side < 2; ++side) {
+      const auto *slab = slabs[side];
+      if (x[0] < slab->extent_xlo || x[0] >= slab->extent_xhi ||
+          x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
+          x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
+      const double middle = 0.5 * (slab->extent_xlo + slab->extent_xhi);
+      const bool near = side == 0 ? x[0] < middle : x[0] >= middle;
+      const int bin = 4 * side + (near ? 0 : 2);
+      relaxation_samples[bin] += mass;
+      relaxation_samples[bin+1] += mass * atom->v[i][component];
+    }
+  }
+}
+
+void FixWLBLMP::relax_interface_velocity(int component)
+{
+  const CouplingProfile::Scope timer(CouplingProfile::VELOCITY_RELAXATION, update->ntimestep);
+  // End-of-step follows the final Verlet kick. Apply before ave/chunk
+  // samples in the canonical input, where fix wlblmp is defined first.
+  const bool tangential = component != 0;
+  const bool continuum_only = !tangential && continuum_relaxation;
+  const bool paired = tangential || paired_face_relaxation;
+  const double gain = tangential ? tangential_relaxation : velocity_relaxation;
+  const double mass_to_lb = (lbm_density / rho_md_ref) / (dx * dx * dx);
+  const double velocity_to_lb = nevery * update->dt / dx;
+  Region *slabs[2] = {leftMDS_reg, rightMDS_reg};
+  const Vector3i lowers[2] = {intL_lo, intR_lo};
+  const Vector3i uppers[2] = {intL_hi, intR_hi};
+  if (continuum_only || paired)
+    MPI_Allreduce(MPI_IN_PLACE, relaxation_samples.data(), 8, MPI_DOUBLE, MPI_SUM, world);
+  std::ofstream log;
+  if (comm->me == 0 && std::getenv("LB_COUPLING_DIAGNOSTICS")) {
+    log.open(tangential ? "MD_LB_TangentialRelaxation.out" : "MD_LB_NormalRelaxation.out",
+             std::ios::app);
+    if (log.tellp() == 0) {
+      log << (tangential ? "# step side component md_mass lb_mass md_u_before lb_u_before " :
+                           "# step side md_mass lb_mass md_ux_before lb_ux_before ")
+          << "requested_lb_impulse "
+             "applied_lb_impulse applied_md_impulse min_axial_pdf";
+      if (!tangential && paired && std::getenv("MULTIXSCALE_TAPERED_FACE_RELAXATION"))
+        log << " lb_extrapolated_ux_change";
+      log << '\n';
+    }
+    log.precision(17);
+  }
+
+  for (int side = 0; side < 2; ++side) {
+    const auto *slab = slabs[side];
+    const bool taper_md = side == 0 && !tangential && paired &&
+        !relaxation_via_obmd && std::getenv("MULTIXSCALE_TAPER_LEFT_MD_RELAXATION");
+    const bool cosine_md = taper_md && std::getenv("MULTIXSCALE_COSINE_LEFT_MD_RELAXATION");
+    constexpr int cosine_bins = 6;
+    const double xmax = cosine_md ? slab->extent_xlo + cosine_bins * dx :
+                        slab->extent_xhi + (taper_md ? 2.0 * dx : 0.0);
+    std::array<double, cosine_bins> cosine_weights{};
+    if (cosine_md) {
+      constexpr double pi = 3.14159265358979323846;
+      for (int bin = 0; bin < cosine_bins; ++bin)
+        cosine_weights[bin] = 0.5 * (1.0 + std::cos(pi * (bin + 0.5) / cosine_bins));
+      // Normalize to unit response of the existing two-bin face estimate.
+      const double response = 1.5 * cosine_weights[0] - 0.5 * cosine_weights[1];
+      for (auto &weight : cosine_weights) weight /= response;
+    }
+    if (taper_md && xmax > slabs[1]->extent_xlo)
+      error->all(FLERR, "Left MD relaxation taper overlaps the right sampling slab");
+    auto visit = [&](auto &&process) {
+      for (int i = 0; i < atom->nlocal; ++i) {
+        const auto *x = atom->x[i];
+        if (!(atom->mask[i] & groupbit) ||
+            x[0] < slab->extent_xlo || x[0] >= xmax ||
+            x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
+            x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
+        const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+        double weight = 1.0;
+        if (cosine_md) {
+          const int bin = static_cast<int>((x[0] - slab->extent_xlo) / dx);
+          weight = cosine_weights[std::min(bin, cosine_bins - 1)];
+        } else if (taper_md && x[0] >= slab->extent_xhi)
+          weight = x[0] < slab->extent_xhi + dx ? 2.0 / 3.0 : 1.0 / 3.0;
+        process(atom->v[i][component], mass, weight, x[0]);
+      }
+    };
+    double md_mass = 0.0;
+    double md_u = 0.0;
+    if (continuum_only || paired) {
+      const double *bins = relaxation_samples.data() + 4 * side;
+      if (!(bins[0] > 0.0 && bins[2] > 0.0 &&
+            std::isfinite(bins[1]) && std::isfinite(bins[3])))
+        error->all(FLERR, "Empty or invalid MD sampling bin for velocity extrapolation");
+      md_mass = (bins[0] + bins[2]) / (continuum_only ? nevery : 1);
+      md_u = 1.5 * bins[1] / bins[0] - 0.5 * bins[3] / bins[2];
+    } else {
+      std::array<double, 2> md{};
+      visit([&](double vx, double mass, double, double) {
+        md[0] += mass;
+        md[1] += mass * vx;
+      });
+      MPI_Allreduce(MPI_IN_PLACE, md.data(), 2, MPI_DOUBLE, MPI_SUM, world);
+      if (!(md[0] > 0.0 && std::isfinite(md[0]) && std::isfinite(md[1])))
+        error->all(FLERR, "Invalid MD slab state before velocity relaxation");
+      md_mass = md[0];
+      md_u = md[1] / md[0];
+    }
+    if (taper_md) {
+      double weighted_mass = 0.0;
+      visit([&](double, double mass, double weight, double) { weighted_mass += mass * weight; });
+      MPI_Allreduce(MPI_IN_PLACE, &weighted_mass, 1, MPI_DOUBLE, MPI_SUM, world);
+      md_mass = weighted_mass;
+    }
+    const auto impulse = lb->relax_face_velocity(
+        lowers[side], uppers[side], md_mass * mass_to_lb, md_u * velocity_to_lb,
+        gain, (continuum_only || paired) ? (side == 0 ? -1 : 1) : 0,
+        paired, component);
+    const double lb_impulse_md = impulse.applied / (mass_to_lb * velocity_to_lb);
+    double md_impulse = 0.0;
+    if (relaxation_via_obmd) {
+      // OBMD reads this force before the next MD step and holds it until
+      // the next coupling update. The MD velocity sample remains in the ROI.
+      obmd_relaxation_force[side][component] = -lb_impulse_md / (nevery * update->dt);
+    } else if (!continuum_only) {
+      const double dv = -lb_impulse_md / md_mass;
+      visit([&](double &velocity, double mass, double weight, double) {
+        const double before = velocity;
+        velocity += weight * dv;
+        md_impulse += mass * (velocity - before);
+      });
+    }
+
+    if (taper_md && gradient_relaxation > 0) {
+      std::array<double, 8> state{};
+      auto bin_index = [&](double x) {
+        return std::min(3, static_cast<int>((x - slab->extent_xlo) / dx));
+      };
+      visit([&](double velocity, double mass, double, double x) {
+        const int bin = bin_index(x);
+        state[bin] += mass;
+        state[bin + 4] += mass * velocity;
+      });
+      MPI_Allreduce(MPI_IN_PLACE, state.data(), 8, MPI_DOUBLE, MPI_SUM, world);
+      for (int i = 0; i < 4; ++i)
+        if (!(state[i] > 0 && std::isfinite(state[i + 4])))
+          error->all(FLERR, "Invalid MD bin for left gradient relaxation");
+      const double md_difference = -2 * state[4] / state[0] +
+                                  3 * state[5] / state[1] - state[6] / state[2];
+      const double lb_difference = impulse.left_face_derivative_after / velocity_to_lb;
+      // Shape (1,3,-r,-r) leaves the linear face estimate and net momentum fixed.
+      // Its quadratic face derivative in cell units is 7+r.
+      const double r = (state[0] + 3 * state[1]) / (state[2] + state[3]);
+      const double scale = gradient_relaxation * (lb_difference - md_difference) / (7 + r);
+      const std::array<double, 4> dv{scale, 3 * scale, -r * scale, -r * scale};
+      std::array<double, 4> delta_momentum{};
+      visit([&](double &velocity, double mass, double, double x) {
+        const int bin = bin_index(x);
+        const double before = velocity;
+        velocity += dv[bin];
+        delta_momentum[bin] += mass * (velocity - before);
+      });
+      for (double delta : delta_momentum) md_impulse += delta;
+      if (std::getenv("LB_COUPLING_DIAGNOSTICS")) {
+        MPI_Allreduce(MPI_IN_PLACE, delta_momentum.data(), 4, MPI_DOUBLE, MPI_SUM, world);
+        if (comm->me == 0) {
+          std::ofstream grad("MD_LeftGradientRelaxation.out", std::ios::app);
+          if (grad.tellp() == 0) grad << "# step grad_lb grad_md_pre grad_md_post face_change net_impulse\n";
+          double d[4];
+          double sum = 0;
+          for (int i = 0; i < 4; ++i) {
+            d[i] = delta_momentum[i] / state[i];
+            sum += delta_momentum[i];
+          }
+          grad.precision(17);
+          grad << update->ntimestep << ' ' << lb_difference / dx << ' ' << md_difference / dx
+               << ' ' << (md_difference - 2*d[0] + 3*d[1] - d[2]) / dx << ' '
+               << 1.5*d[0] - 0.5*d[1] << ' ' << sum << '\n';
+        }
+      }
+    }
+
+    if (std::getenv("LB_COUPLING_DIAGNOSTICS")) {
+      MPI_Allreduce(MPI_IN_PLACE, &md_impulse, 1, MPI_DOUBLE, MPI_SUM, world);
+      if (log) {
+        log << update->ntimestep << ' ' << side << ' ';
+        if (tangential) log << component << ' ';
+        log << md_mass << ' '
+            << impulse.mass / mass_to_lb << ' ' << md_u << ' '
+            << impulse.velocity_before / velocity_to_lb << ' '
+            << impulse.requested / (mass_to_lb * velocity_to_lb) << ' '
+            << lb_impulse_md << ' ' << md_impulse << ' ' << impulse.min_axial_pdf;
+        if (impulse.face_velocity_change) log << ' ' << *impulse.face_velocity_change / velocity_to_lb;
+        log << '\n';
+      }
+    }
+  }
+  relaxation_samples.fill(0.0);
+}
+
 
 void FixWLBLMP::output()
 {
@@ -422,11 +793,113 @@ void FixWLBLMP::output()
 }
 
 
+void FixWLBLMP::apply_closed_slit_mass_balance(const std::array<double, 2> &before)
+{
+  const double mass_to_md = (rho_md_ref / lbm_density) * dx * dx * dx;
+  double crossing[2] = {roi_mass_crossing[0], roi_mass_crossing[1]};
+  MPI_Allreduce(MPI_IN_PLACE, crossing, 2, MPI_DOUBLE, MPI_SUM, world);
+  roi_mass_crossing[0] = roi_mass_crossing[1] = 0.0;
+
+  const auto predicted = lb->slit_reservoir_mass(intL_hi[0], intR_lo[0]);
+  const int cells[2] = {intL_hi[0] - 1, intR_lo[0]};
+  const auto exterior = flow_mode == "US" ? lb->slit_exterior_mass()
+                                          : LBWalberlaBase::SlitExteriorMass{};
+  // Diagnostic ablation keeps the crossings and exterior ledger active.
+  // Both branches use the same mass feedback throughout equilibration.
+  const bool skip_correction = flow_mode == "US" &&
+                               std::getenv("MULTIXSCALE_SLIT_TEST_SUPPRESS_US_MASS");
+  const bool spread_mass = std::getenv("MULTIXSCALE_SLIT_SPREAD_MASS");
+  const int nx = static_cast<int>(std::lround(domain->xprd / dx));
+  if (spread_mass && (cells[0] < 3 || cells[1] > nx - 4))
+    error->all(FLERR, "Three-column slit mass correction requires three reservoir columns inside each exterior end");
+  std::array<double, 2> applied{};
+  for (int side = 0; side < 2; ++side) {
+    const double exterior_gain = exterior.stock_change[side] - exterior.from_interior[side];
+    const double target = exterior_gain - crossing[side] / mass_to_md;
+    const double correction = target - (predicted[side] - before[side]);
+    if (skip_correction) continue;
+    if (spread_mass) {
+      // Taper the scalar mass source away from the face. The rest PDFs
+      // carry no momentum or stress. Keep the integrated source the same.
+      constexpr std::array<double, 3> weights{0.5, 1.0 / 3.0, 1.0 / 6.0};
+      const int into_reservoir = side == 0 ? -1 : 1;
+      for (int offset = 0; offset < int(weights.size()); ++offset)
+        applied[side] += lb->add_slit_rest_mass(cells[side] + offset * into_reservoir,
+                                                weights[offset] * correction);
+    } else {
+      applied[side] = lb->add_slit_rest_mass(cells[side], correction);
+    }
+  }
+
+  if (comm->me == 0) {
+    std::ofstream trace("LBM_ClosedFaceMass.out", std::ios::app);
+    trace.precision(17);
+    trace << update->ntimestep;
+    for (int side = 0; side < 2; ++side)
+      trace << ' ' << crossing[side] << ' ' << mass_to_md * (predicted[side] - before[side])
+            << ' ' << mass_to_md * applied[side];
+    trace << '\n';
+    if (flow_mode == "US") {
+      std::ifstream previous("LBM_ExteriorMass.out");
+      const bool first_record = previous.peek() == std::ifstream::traits_type::eof();
+      std::ofstream external("LBM_ExteriorMass.out", std::ios::app);
+      if (first_record)
+        external << "# step left_stock_change left_in_from_interior left_net_exterior "
+                    "right_stock_change right_in_from_interior right_net_exterior (MD mass units)\n";
+      external.precision(17);
+      external << update->ntimestep;
+      for (int side = 0; side < 2; ++side)
+        external << ' ' << mass_to_md * exterior.stock_change[side]
+                 << ' ' << mass_to_md * exterior.from_interior[side]
+                 << ' ' << mass_to_md * (exterior.stock_change[side] - exterior.from_interior[side]);
+      external << '\n';
+    }
+  }
+}
+
 void FixWLBLMP::post_force(int vflag)
 {
-  lb->ghost_communication();
+  const CouplingProfile::Scope timer(CouplingProfile::MDLBM_POST_FORCE, update->ntimestep);
+  communicate_lb_ghosts();
 
   const bigint step = update->ntimestep;
+  const bool trace_streamed_flux = std::getenv("MULTIXSCALE_TRACE_STREAMED_FLUX");
+  const bool use_streamed_flux = std::getenv("MULTIXSCALE_STREAMED_SHEAR_TRACTION");
+  const bool impose_streamed_flux = std::getenv("MULTIXSCALE_IMPOSE_SHEAR_FLUX");
+  const bool impose_normal_flux = std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
+  const bool trace_normal_flux = std::getenv("MULTIXSCALE_TRACE_NORMAL_FLUX") || impose_normal_flux;
+  const bool trace_face_mass = std::getenv("MULTIXSCALE_TRACE_FACE_MASS");
+  const bool close_face_mass = std::getenv("MULTIXSCALE_CONSERVE_FACE_MASS");
+  if (close_face_mass && ((flow_mode != "EQ" && flow_mode != "US") ||
+      !std::getenv("MULTIXSCALE_SLIT_Y") ||
+      !std::getenv("MULTIXSCALE_POST_STREAM") || velocity_relaxation_active() ||
+      tangential_relaxation_active()))
+    error->all(FLERR, "Conservative face mass requires an EQ or US post-stream slit without velocity relaxation");
+  if (close_face_mass && !roi_mass_crossing) {
+    const auto fixes = modify->get_fix_by_style("^obmd");
+    if (fixes.size() != 1) error->all(FLERR, "Conservative face mass requires one OBMD fix");
+    int dim{};
+    roi_mass_crossing = static_cast<double *>(fixes.front()->extract("roi_mass_crossing", dim));
+    const auto *planes = static_cast<double *>(fixes.front()->extract("roi_mass_planes", dim));
+    if (!roi_mass_crossing || !planes ||
+        std::abs(planes[0] - (domain->boxlo[0] + intL_hi[0] * dx)) > 1e-8 * dx ||
+        std::abs(planes[1] - (domain->boxlo[0] + intR_lo[0] * dx)) > 1e-8 * dx)
+      error->all(FLERR, "OBMD ROI cut must coincide with the LB control volume cut");
+  }
+  if (trace_face_mass && (!std::getenv("MULTIXSCALE_SLIT_Y") ||
+                          !std::getenv("MULTIXSCALE_POST_STREAM")))
+    error->all(FLERR, "Face mass diagnostics require post-stream slit-y coupling");
+  if (pressure_offset_md != 0.0 && !impose_normal_flux)
+    error->all(FLERR, "pressure_offset_md requires shared normal link flux");
+  if (trace_normal_flux && ((flow_mode != "EQ" && flow_mode != "US") ||
+      !std::getenv("MULTIXSCALE_POST_STREAM") ||
+      (impose_normal_flux && std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU"))))
+    error->all(FLERR, "Normal link flux requires post-stream EQ or US without a competing acoustic target");
+  if (impose_streamed_flux && use_streamed_flux)
+    error->all(FLERR, "Select one streamed shear traction mode");
+  if ((trace_streamed_flux || use_streamed_flux || impose_streamed_flux) &&
+      (flow_mode != "shear" || !std::getenv("MULTIXSCALE_POST_STREAM")))
+    error->all(FLERR, "Streamed shear traction requires post-stream shear coupling");
 
   const bool write_vtk = vtk_output && (
       (step == 0) ||
@@ -439,26 +912,106 @@ void FixWLBLMP::post_force(int vflag)
     // The legacy order collides the imposed stress, then overwrites the
     // reconstructed arrivals with populations streamed from the LB interior.
     if (std::getenv("MULTIXSCALE_POST_STREAM")) {
-      lb->integrate();
-      lb->ghost_communication();
-      interface_flux_planes();
+      std::array<double, 2> reservoir_before{};
+      if (close_face_mass)
+        reservoir_before = lb->slit_reservoir_mass(intL_hi[0], intR_lo[0]);
+      integrate_lb();
+      std::array<double, 3> left{}, right{};
+      if (trace_streamed_flux || use_streamed_flux || impose_streamed_flux || trace_normal_flux ||
+          trace_face_mass) {
+        const CouplingProfile::Scope read_timer(CouplingProfile::LINK_FLUX_READ, step);
+        std::array<double, 2> left_mass{}, right_mass{};
+        left = lb->streamed_momentum_flux(intL_lo[0], trace_face_mass ? &left_mass : nullptr);
+        right = lb->streamed_momentum_flux(intR_hi[0], trace_face_mass ? &right_mass : nullptr);
+        if (trace_face_mass && comm->me == 0) {
+          const double mass_to_md = (rho_md_ref / lbm_density) * dx * dx * dx;
+          std::ifstream previous("LBM_FaceMass.out");
+          const bool first_record = previous.peek() == std::ifstream::traits_type::eof();
+          std::ofstream trace("LBM_FaceMass.out", std::ios::app);
+          if (first_record)
+            trace << "# step left_into_md left_into_lb right_into_md right_into_lb (MD mass units)\n";
+          trace.precision(17);
+          trace << step << ' ' << mass_to_md * left_mass[0] << ' '
+                << mass_to_md * left_mass[1] << ' ' << mass_to_md * right_mass[1]
+                << ' ' << mass_to_md * right_mass[0] << '\n';
+        }
+      }
+      communicate_lb_ghosts();
+      const bool average_link_flux = impose_streamed_flux &&
+                                     std::getenv("MULTIXSCALE_AVERAGE_LINK_SHEAR");
+      interface_flux_planes(average_link_flux || impose_normal_flux ? &left : nullptr,
+                            average_link_flux || impose_normal_flux ? &right : nullptr,
+                            impose_normal_flux);
+      if (trace_streamed_flux || use_streamed_flux || impose_streamed_flux || trace_normal_flux) {
+        const double stress_to_md = rho_md_ref / lbm_density *
+                                    std::pow(dx / (nevery * update->dt), 2);
+        if (trace_normal_flux) {
+          const double left_raw = left[2], right_raw = right[2];
+          if (impose_normal_flux) {
+            const CouplingProfile::Scope impose_timer(CouplingProfile::LINK_FLUX_IMPOSE, step);
+            left[2] += lb->impose_streamed_momentum_flux(intL_lo[0], -1,
+                {0.0, 0.0, (pxxL_to_obmd - pressure_offset_md) / stress_to_md - left_raw})[2];
+            right[2] += lb->impose_streamed_momentum_flux(intR_hi[0], 1,
+                {0.0, 0.0, (pxxR_to_obmd - pressure_offset_md) / stress_to_md - right_raw})[2];
+          }
+          if (comm->me == 0) {
+            std::ofstream trace("LBM_StreamedNormalFlux.out", std::ios::app);
+            trace.precision(17);
+            trace << step << ' ' << (left_raw * stress_to_md + pressure_offset_md) << ' '
+                  << (right_raw * stress_to_md + pressure_offset_md) << ' ' << (left[2] * stress_to_md + pressure_offset_md) << ' '
+                  << (right[2] * stress_to_md + pressure_offset_md) << ' ' << pxxL_to_obmd << ' '
+                  << pxxR_to_obmd << '\n';
+          }
+        }
+        if (impose_streamed_flux) {
+          const CouplingProfile::Scope impose_timer(CouplingProfile::LINK_FLUX_IMPOSE, step);
+          const auto left_change = lb->impose_streamed_momentum_flux(intL_lo[0], -1,
+              {pxyL_to_obmd / stress_to_md - left[0],
+               pxzL_to_obmd / stress_to_md - left[1]});
+          const auto right_change = lb->impose_streamed_momentum_flux(intR_hi[0], 1,
+              {pxyR_to_obmd / stress_to_md - right[0],
+               pxzR_to_obmd / stress_to_md - right[1]});
+          for (int component = 0; component < 2; ++component) {
+            left[component] += left_change[component];
+            right[component] += right_change[component];
+          }
+        }
+        for (auto &value : left) value *= stress_to_md;
+        for (auto &value : right) value *= stress_to_md;
+        if (comm->me == 0 && !trace_normal_flux) {
+          std::ofstream trace("LBM_StreamedShearFlux.out", std::ios::app);
+          trace.precision(17);
+          trace << step << ' ' << left[0] << ' ' << right[0] << ' '
+                << left[1] << ' ' << right[1] << ' '
+                << pxyL_to_obmd << ' ' << pxyR_to_obmd << ' '
+                << pxzL_to_obmd << ' ' << pxzR_to_obmd << '\n';
+        }
+        if (use_streamed_flux) {
+          pxyL_to_obmd = left[0];
+          pxyR_to_obmd = right[0];
+          pxzL_to_obmd = left[1];
+          pxzR_to_obmd = right[1];
+        }
+      }
+      if (close_face_mass) apply_closed_slit_mass_balance(reservoir_before);
     } else {
       interface_flux_planes();
-      lb->ghost_communication();
-      lb->integrate();
+      communicate_lb_ghosts();
+      integrate_lb();
     }
-    lb->ghost_communication();
+    communicate_lb_ghosts();
   }
 
   if (write_vtk) {
-    lb->ghost_communication();
+    communicate_lb_ghosts();
 
     lb->write_vtk("vtk_out/velocity");
     lb->write_vtk("vtk_out/density");
   }
 
 
-if (update->ntimestep % nevery == 0) {
+if (update->ntimestep % nevery == 0 && !velocity_relaxation_active() &&
+    !tangential_relaxation_active()) {
   output();
 }
 }
@@ -511,9 +1064,23 @@ void FixWLBLMP::parse_blocks(int narg, char **arg)
     iarg += 2;
 }
 
+else if (strcmp(arg[iarg], "backend") == 0) {
+    if (iarg + 1 >= narg ||
+        (strcmp(arg[iarg + 1], "cpu") != 0 && strcmp(arg[iarg + 1], "gpu") != 0))
+      error->all(FLERR, "Fix wlblmp backend must be cpu or gpu");
+    gpu_backend = strcmp(arg[iarg + 1], "gpu") == 0;
+    iarg += 2;
+}
 else if (strcmp(arg[iarg], "rho_md") == 0) {
     if (iarg + 1 >= narg) error->all(FLERR, "Missing rho_md value");
     rho_md_ref = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    iarg += 2;
+}
+else if (strcmp(arg[iarg], "pressure_offset_md") == 0) {
+    if (iarg + 1 >= narg) error->all(FLERR, "Missing pressure_offset_md value");
+    pressure_offset_md = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+    if (!std::isfinite(pressure_offset_md))
+      error->all(FLERR, "pressure_offset_md must be finite");
     iarg += 2;
 }
 else if (strcmp(arg[iarg], "ultrasound") == 0) {
@@ -864,39 +1431,49 @@ std::array<double,4> FixWLBLMP::compute_md_density_momentum_region(
   return r;
 }
 
-void FixWLBLMP::interface_flux_planes(){
-
-// multixscale: sample both MD slabs together. Third/fourth kinetic moments are not used
-// by the active bridge closure; retain correctly sized API placeholders below.
-  const int icompute = modify->find_compute("peratom");
-  if (icompute < 0)
-    error->all(FLERR, "Fix wlblmp requires: compute peratom all stress/atom NULL");
-  auto *cstress = modify->compute[icompute];
-  if (!cstress->peratom_flag || cstress->size_peratom_cols < 6)
-    error->all(FLERR, "Compute peratom must provide 6 per-atom stress components");
-  if (cstress->invoked_peratom != update->ntimestep) {
-    cstress->compute_peratom();
-    cstress->invoked_flag |= Compute::INVOKED_PERATOM;
-  }
+void FixWLBLMP::interface_flux_planes(const std::array<double, 3> *left_flux,
+                                        const std::array<double, 3> *right_flux,
+                                        bool share_normal_flux)
+{
+  const CouplingProfile::Scope interface_timer(CouplingProfile::INTERFACE_TOTAL, update->ntimestep);
   std::array<double,22> sampled{};
   Region *slabs[2] = {leftMDS_reg, rightMDS_reg};
-  for (int i = 0; i < atom->nlocal; ++i) {
-    if (!(atom->mask[i] & groupbit)) continue;
-    const auto *x = atom->x[i];
-    const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
-    for (int side = 0; side < 2; ++side) {
-      const auto *slab = slabs[side];
-      if (x[0] < slab->extent_xlo || x[0] >= slab->extent_xhi ||
-          x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
-          x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
-      const int offset = 11 * side;
-      for (int k = 0; k < 6; ++k) sampled[offset+k] += cstress->array_atom[i][k];
-      sampled[offset+6] += mass;
-      for (int k = 0; k < 3; ++k) sampled[offset+7+k] += mass * atom->v[i][k];
-      sampled[offset+10] += 1.0;
+  {
+    const CouplingProfile::Scope sample_timer(CouplingProfile::MD_SAMPLE, update->ntimestep);
+
+    // multixscale: sample both MD slabs together. Third/fourth kinetic moments are not used
+    // by the active bridge closure; retain correctly sized API placeholders below.
+    const int icompute = modify->find_compute("peratom");
+    if (icompute < 0)
+      error->all(FLERR, "Fix wlblmp requires: compute peratom all stress/atom NULL");
+    auto *cstress = modify->compute[icompute];
+    if (!cstress->peratom_flag || cstress->size_peratom_cols < 6)
+      error->all(FLERR, "Compute peratom must provide 6 per-atom stress components");
+    if (cstress->invoked_peratom != update->ntimestep) {
+      cstress->compute_peratom();
+      cstress->invoked_flag |= Compute::INVOKED_PERATOM;
+    }
+    for (int i = 0; i < atom->nlocal; ++i) {
+      if (!(atom->mask[i] & groupbit)) continue;
+      const auto *x = atom->x[i];
+      const double mass = atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]];
+      for (int side = 0; side < 2; ++side) {
+        const auto *slab = slabs[side];
+        if (x[0] < slab->extent_xlo || x[0] >= slab->extent_xhi ||
+            x[1] < slab->extent_ylo || x[1] >= slab->extent_yhi ||
+            x[2] < slab->extent_zlo || x[2] >= slab->extent_zhi) continue;
+        const int offset = 11 * side;
+        for (int k = 0; k < 6; ++k) sampled[offset+k] += cstress->array_atom[i][k];
+        sampled[offset+6] += mass;
+        for (int k = 0; k < 3; ++k) sampled[offset+7+k] += mass * atom->v[i][k];
+        sampled[offset+10] += 1.0;
+      }
+    }
+    {
+      const CouplingProfile::Scope reduce_timer(CouplingProfile::MD_SAMPLE_REDUCE, update->ntimestep);
+      MPI_Allreduce(MPI_IN_PLACE, sampled.data(), 22, MPI_DOUBLE, MPI_SUM, world);
     }
   }
-  MPI_Allreduce(MPI_IN_PLACE, sampled.data(), 22, MPI_DOUBLE, MPI_SUM, world);
   std::array<double,4> md_rho_mom_L{}, md_rho_mom_R{};
   std::array<double,4> *rho_mom[2] = {&md_rho_mom_L, &md_rho_mom_R};
   std::vector<double> *flux[2] = {&md_flux_L, &md_flux_R};
@@ -914,7 +1491,7 @@ void FixWLBLMP::interface_flux_planes(){
   const std::vector<double> third_moments_L(10,0.0), third_moments_R(10,0.0);
   const std::vector<double> fourth_moments_L(15,0.0), fourth_moments_R(15,0.0);
 
-  lb->ghost_communication();
+  communicate_lb_ghosts();
 
   std::array<double,6> Target_stress_sum_L{};
   std::array<double,6> Target_stress_sum_R{};
@@ -934,9 +1511,11 @@ void FixWLBLMP::interface_flux_planes(){
   const double stress_to_md = 1.0 / stress_to_lbu;
 
 
-    for (int s = 0; s < 6; ++s) {
-    md_flux_L_lbu[s] = md_flux_L[s] * stress_to_lbu;
-    md_flux_R_lbu[s] = md_flux_R[s] * stress_to_lbu;
+  for (int s = 0; s < 6; ++s) {
+    // The symmetric tensor is stored as xx, yy, zz, xy, xz, yz.
+    const double offset = s < 3 ? pressure_offset_md : 0.0;
+    md_flux_L_lbu[s] = (md_flux_L[s] - offset) * stress_to_lbu;
+    md_flux_R_lbu[s] = (md_flux_R[s] - offset) * stress_to_lbu;
     }
 
   const double third_to_lbu  = stress_to_lbu * (dt_lbm_md / dx);
@@ -974,41 +1553,52 @@ md_rho_mom_R_lbu[3] = md_rho_mom_R[3] * rho_factor * u_factor;
 
 
 
-lb->set_moment_tensors(
-    CSL_lo, CSL_hi,        // measure here
-    intL_lo, intL_hi,      // apply here
-    md_flux_L_lbu,
-    "West",                 
-    Target_stress_sum_L,
-    num_interface_cells_L,
-    md_rho_mom_L_lbu,
-    third_moments_L_lbu,
-    fourth_moments_L_lbu);
+  {
+    const CouplingProfile::Scope face_timer(CouplingProfile::LB_FACE, update->ntimestep);
+    lb->set_moment_tensors(
+        CSL_lo, CSL_hi,        // measure here
+        intL_lo, intL_hi,      // apply here
+        md_flux_L_lbu,
+        "West",
+        Target_stress_sum_L,
+        num_interface_cells_L,
+        md_rho_mom_L_lbu,
+        third_moments_L_lbu,
+        fourth_moments_L_lbu, left_flux, share_normal_flux);
 
-lb->set_moment_tensors(
-    CSR_lo, CSR_hi,        // measure here
-    intR_lo, intR_hi,      // apply here
-    md_flux_R_lbu,
-    "East",                 
-    Target_stress_sum_R,
-    num_interface_cells_R,
-    md_rho_mom_R_lbu,
-    third_moments_R_lbu,
-    fourth_moments_R_lbu);
+    lb->set_moment_tensors(
+        CSR_lo, CSR_hi,        // measure here
+        intR_lo, intR_hi,      // apply here
+        md_flux_R_lbu,
+        "East",
+        Target_stress_sum_R,
+        num_interface_cells_R,
+        md_rho_mom_R_lbu,
+        third_moments_R_lbu,
+        fourth_moments_R_lbu, right_flux, share_normal_flux);
+  }
 
 if (num_interface_cells_L == 0 || num_interface_cells_R == 0)
     error->all(FLERR, "No interface cells found while averaging LBM stress");
 
   // multixscale: Target_stress_sum_L/R hold the averaged traction targets (in LBU).
   // Convert directly to MD units for OBMD.
-  pxxL_to_obmd = Target_stress_sum_L[0] * stress_to_md;
-  pxxR_to_obmd = Target_stress_sum_R[0] * stress_to_md;
+  pxxL_to_obmd = Target_stress_sum_L[0] * stress_to_md + pressure_offset_md;
+  pxxR_to_obmd = Target_stress_sum_R[0] * stress_to_md + pressure_offset_md;
 
   pxyL_to_obmd = Target_stress_sum_L[3] * stress_to_md;
   pxyR_to_obmd = Target_stress_sum_R[3] * stress_to_md;
 
   pxzL_to_obmd = Target_stress_sum_L[4] * stress_to_md;
   pxzR_to_obmd = Target_stress_sum_R[4] * stress_to_md;
+  if (comm->me == 0 && std::getenv("MULTIXSCALE_TRACE_HANDOFF")) {
+    std::ofstream trace("MDLBM_TractionPublished.out", std::ios::app);
+    trace.precision(17);
+    trace << update->ntimestep << ' ' << pxxL_to_obmd << ' ' << pxxR_to_obmd << ' '
+          << pxyL_to_obmd << ' ' << pxyR_to_obmd << ' '
+          << pxzL_to_obmd << ' ' << pxzR_to_obmd << '\n';
+  }
+
 
   // *** multixscale: record the source and returned normal momentum flux
   // at the same update. The bridge returns their arithmetic mean.
@@ -1032,6 +1622,10 @@ if (num_interface_cells_L == 0 || num_interface_cells_R == 0)
 void *FixWLBLMP::extract(const char *str, int &dim)
 {
   dim = 0;
+  if (relaxation_via_obmd && strcmp(str, "relaxation_force_left") == 0)
+    return obmd_relaxation_force[0].data();
+  if (relaxation_via_obmd && strcmp(str, "relaxation_force_right") == 0)
+    return obmd_relaxation_force[1].data();
   if (strcmp(str, "pxxL_to_obmd") == 0) return &pxxL_to_obmd;
   if (strcmp(str, "pxxR_to_obmd") == 0) return &pxxR_to_obmd;
   if (strcmp(str, "pxyL_to_obmd") == 0) return &pxyL_to_obmd;
@@ -1044,6 +1638,8 @@ void *FixWLBLMP::extract(const char *str, int &dim)
 
 void FixWLBLMP::output_lbm_x_profile()
 {
+  if (CouplingProfile::settings().skip_profile_output) return;
+  const CouplingProfile::Scope timer(CouplingProfile::LBM_X_PROFILE, update->ntimestep);
   const int gx = params.grid_dimensions[0];
   std::vector<double> local_rho_sum, local_ux_sum, local_uy_sum, local_uz_sum;
   std::vector<int64_t> local_count;
@@ -1053,13 +1649,17 @@ void FixWLBLMP::output_lbm_x_profile()
   // Reduce variant regressed measured512-rank performance despite fewer calls.
   std::vector<double> rho_sum(gx), ux_sum(gx), uy_sum(gx), uz_sum(gx);
   std::vector<int64_t> count(gx,0);
-  MPI_Allreduce(local_rho_sum.data(),rho_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
-  MPI_Allreduce(local_ux_sum.data(),ux_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
-  MPI_Allreduce(local_uy_sum.data(),uy_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
-  MPI_Allreduce(local_uz_sum.data(),uz_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
-  MPI_Allreduce(local_count.data(),count.data(),gx,MPI_INT64_T,MPI_SUM,world);
+  {
+    const CouplingProfile::Scope reduce_timer(CouplingProfile::LBM_X_PROFILE_REDUCE, update->ntimestep);
+    MPI_Allreduce(local_rho_sum.data(),rho_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+    MPI_Allreduce(local_ux_sum.data(),ux_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+    MPI_Allreduce(local_uy_sum.data(),uy_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+    MPI_Allreduce(local_uz_sum.data(),uz_sum.data(),gx,MPI_DOUBLE,MPI_SUM,world);
+    MPI_Allreduce(local_count.data(),count.data(),gx,MPI_INT64_T,MPI_SUM,world);
+  }
 
   if (comm->me == 0) {
+    const CouplingProfile::Scope write_timer(CouplingProfile::LBM_X_PROFILE_WRITE, update->ntimestep);
     static bool first_write = true;
     std::ofstream fout("LBM_X_Profile.out", std::ios::app);
 

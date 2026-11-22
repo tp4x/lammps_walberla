@@ -32,6 +32,7 @@
 
 #include <utils/Vector.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -51,6 +52,24 @@ public:
    * calling any getter function that reads from the halo region.
    */
   virtual void integrate() = 0;
+  // Mean signed fluxes of y, z, and x momentum across the full yz plane.
+  virtual std::array<double, 3> streamed_momentum_flux(
+      int right_x, std::array<double, 2> *crossing_mass = nullptr) const = 0;
+  virtual std::array<double, 3> impose_streamed_momentum_flux(
+      int right_x, int into_reservoir, std::array<double, 3> const &flux_delta) = 0;
+
+
+
+  // Fluid-cell mass at x < left_cut and x >= right_cut, in lattice units.
+  virtual std::array<double, 2> slit_reservoir_mass(int left_cut, int right_cut) const = 0;
+  struct SlitExteriorMass {
+    std::array<double, 2> stock_change{};
+    std::array<double, 2> from_interior{};
+  };
+  // Last US tick, before/after end-row storage and raw adjacent streaming.
+  virtual SlitExteriorMass slit_exterior_mass() const = 0;
+  // Apply mass to a single plane without changing local momentum or second moments.
+  virtual double add_slit_rest_mass(int global_x, double mass) = 0;
 
   /** @brief Perform a full ghost communication. */
   virtual void ghost_communication() = 0;
@@ -195,7 +214,26 @@ virtual void set_moment_tensors(
     int64_t &num_interface_cells,
     std::array<double,4> const &md_rho_momentum,
     std::vector<double> const &md_third_moments,
-    std::vector<double> const &md_fourth_moments) = 0;
+    std::vector<double> const &md_fourth_moments,
+    std::array<double, 3> const *streamed_flux = nullptr,
+    bool share_normal_flux = false) = 0;
+
+  struct FaceImpulse {
+    double mass{};
+    double velocity_before{};
+    double requested{};
+    double applied{};
+    double min_axial_pdf{};
+    std::optional<double> face_velocity_change;
+    double left_face_derivative_after{}; // lattice velocity per lattice spacing
+  };
+
+  // Apply a mass-neutral axial impulse over the owned cells of a face.
+  // Arguments and result are in lattice units (total mass and momentum).
+  virtual FaceImpulse relax_face_velocity(
+      Utils::Vector3i const &lower, Utils::Vector3i const &upper,
+      double md_mass, double md_velocity, double fraction,
+      int reservoir_direction, bool paired_face, int component) = 0;
 
   /** @brief Select flow mode: "shear" or "US". */
   virtual void set_flow_mode(std::string const &mode) = 0;

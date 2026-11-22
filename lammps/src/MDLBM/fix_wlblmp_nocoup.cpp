@@ -28,6 +28,10 @@
 #include "compute.h"
 #include "region_block.h"
 #include "tests_common_lb.hpp"
+#ifdef MULTIXSCALE_CUDA_BRIDGE
+#include <walberla_bridge/lattice_boltzmann/lb_walberla_init.hpp>
+#include <cstdlib>
+#endif
 #include <walberla_bridge/LatticeWalberla.hpp>
 #include <walberla_bridge/lattice_boltzmann/LBWalberlaBase.hpp>
 #include <walberla_bridge/lattice_boltzmann/lb_walberla_init.hpp>
@@ -216,8 +220,27 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   
   params.lattice = std::make_shared<LatticeWalberla>(params.grid_dimensions, mpi_shape, mpi_shape, 2u, &processIdMap);  
   
+  if (gpu_backend && (flow_mode != "EQ" || vtk_output ||
+                      std::getenv("MULTIXSCALE_SLIT_Y") ||
+                      std::getenv("MULTIXSCALE_POST_STREAM")))
+    error->all(FLERR, "Fix wlblmp backend gpu requires default EQ with vtk no");
+#ifndef MULTIXSCALE_CUDA_BRIDGE
+  if (gpu_backend)
+    error->all(FLERR, "Fix wlblmp backend gpu requires a CUDA waLBerla build");
+#endif
   gen = thermalized_lbs();
-  lb = gen[0](params);
+  #ifdef MULTIXSCALE_CUDA_BRIDGE
+  if (gpu_backend) {
+    set_device_id_per_rank();
+    lb = new_lb_walberla_gpu(params.lattice, params.viscosity, params.density, false);
+    lb->set_collision_model(params.kT, params.seed);
+    lb->ghost_communication();
+    if (comm->me == 0) utils::logmesg(lmp, "waLBerla CUDA backend selected\n");
+  } else
+#endif
+  {
+    lb = gen[0](params);
+  }
 
   lb->set_flow_mode(flow_mode);
   const double lb_time = nevery * update->dt;
@@ -472,6 +495,13 @@ void FixWlblmpNoCoup::parse_blocks(int narg, char **arg)
     iarg += 2;
 }
 
+else if (strcmp(arg[iarg], "backend") == 0) {
+    if (iarg + 1 >= narg ||
+        (strcmp(arg[iarg + 1], "cpu") != 0 && strcmp(arg[iarg + 1], "gpu") != 0))
+      error->all(FLERR, "Fix wlblmp backend must be cpu or gpu");
+    gpu_backend = strcmp(arg[iarg + 1], "gpu") == 0;
+    iarg += 2;
+}
 else if (strcmp(arg[iarg], "rho_md") == 0) {
     if (iarg + 1 >= narg) error->all(FLERR, "Missing rho_md value");
     rho_md_ref = utils::numeric(FLERR, arg[iarg + 1], false, lmp);

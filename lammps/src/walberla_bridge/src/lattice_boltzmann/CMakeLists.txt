@@ -23,5 +23,5 @@ target_sources(espresso_walberla PRIVATE lb_walberla_init.cpp
   stress_tensor.cpp)
 
 if(ESPRESSO_BUILD_WITH_CUDA AND WALBERLA_BUILD_WITH_CUDA)
-  target_sources(espresso_walberla_cuda PRIVATE lb_walberla_init.cu)
+  target_sources(espresso_walberla_cuda PRIVATE lb_walberla_init.cu eq_wall_cuda.cu eq_interface_cuda.cu)
 endif()
