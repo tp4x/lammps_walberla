@@ -1529,9 +1529,11 @@ void FixObmdMerged::post_force(int vflag)
   const CouplingProfile::Scope timer(CouplingProfile::OBMD_POST_FORCE, update->ntimestep);
   if (update->ntimestep % nevery) { return; }
 
-  // parallel forces
-  reg_force(vflag, iregion, momentumForce_left, step_parallel);
-  reg_force(vflag, iregion2, momentumForce_right, step_parallel);
+  // Normalize the two face forces with one atom traversal and one reduction.
+  double parallel_norm[2]{};
+  g_par_global_pair_charged(iregion, iregion2, step_parallel, parallel_norm);
+  reg_force(vflag, iregion, momentumForce_left, step_parallel, parallel_norm[0]);
+  reg_force(vflag, iregion2, momentumForce_right, step_parallel, parallel_norm[1]);
 
   // Apply the held correction independently of the nominal traction load.
   if (relaxation_force[0]) reg_force_perp(vflag, iregion, relaxation_force[0], step_perp, true);
@@ -1556,6 +1558,30 @@ void FixObmdMerged::post_force(int vflag)
 }
 
 /* ---------------------------------------------------------------------- */
+
+void FixObmdMerged::g_par_global_pair_charged(Region *left, Region *right, int step,
+                                                  double *norm)
+{
+  if (step)
+    error->all(FLERR, "For now implemented only for !step");
+  if (left) left->prematch();
+  if (right) right->prematch();
+
+  double local[2]{};
+  double *mass = atom->mass;
+  int *type = atom->type;
+  int *mask = atom->mask;
+  double **x = atom->x;
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (slit_y && !(mask[i] & groupbit)) continue;
+    const double particle_mass = mass[type[i]];
+    if (left && left->match(x[i][0], x[i][1], x[i][2]))
+      local[0] += g_par_local_charged(particle_mass, left, x[i][0], step);
+    if (right && right->match(x[i][0], x[i][1], x[i][2]))
+      local[1] += g_par_local_charged(particle_mass, right, x[i][0], step);
+  }
+  MPI_Allreduce(local, norm, 2, MPI_DOUBLE, MPI_SUM, world);
+}
 
 double FixObmdMerged::g_par_global_charged(Region *region, int step)
 {
@@ -1703,7 +1729,8 @@ double FixObmdMerged::g_perp_global_charged(Region *iregion_var, int step)
 
 /* ---------------------------------------------------------------------- */
 
-void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, int step)
+void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, int step,
+                                double gtmp)
 {
   if (region) region->prematch();
   v_init(vflag);
@@ -1718,10 +1745,10 @@ void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, 
   double mass_tmp;
   int *type = atom->type;
 
-  double gtmp = g_par_global_charged(region, step);
+  // The shared normalization was computed for both faces in post_force.
 
   // Region counts formerly reduced here were used only by commented debug
-  // printing. Force normalization remains the independent gtmp reduction.
+  // printing. The supplied normalization is the global gtmp value.
   if (fabs(gtmp) < EPSILON) {
   if (comm->me == 0) {
     std::cout << "WARNING: OBMD parallel force skipped because gtmp = "

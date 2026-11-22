@@ -137,10 +137,11 @@ class FixObmdMerged : public Fix {
 
   void try_inserting(Region *, int, double *vnewl, double *vnewr);
   void try_deleting(Region *, double *vnewl, double *vnewr);
-  void reg_force(int, Region *, double *, int);
+  void reg_force(int, Region *, double *, int, double);
   void reg_force_perp(int, Region *, const double *, int, bool relaxation = false);
   double g_par_global(Region *, int);
   double g_par_global_charged(Region *, int);
+  void g_par_global_pair_charged(Region *, Region *, int, double *);
   double g_perp_global(Region *, int);
   double g_perp_global_charged(Region *, int);
   double g_par_local(Region *, double, int);
