@@ -1,0 +1,33 @@
+\documentclass{article}
+\usepackage[paperwidth=174mm,paperheight=97mm,margin=2mm]{geometry}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\pagestyle{empty}
+\definecolor{pine}{HTML}{167D80}
+\definecolor{indigo}{HTML}{4054A4}
+\definecolor{plum}{HTML}{AF571E}
+\begin{document}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=138mm,height=69mm,
+  xlabel={Cycles since ultrasound started},ylabel={Gel volume change (\%)},
+  title={Gel volume during ultrasound},
+  xmin=-3,xmax=16,xtick={-3,0,4,8,12,16},
+  scaled ticks=false,xticklabels={-3,0,4,8,12,16},yticklabel={\pgfmathprintnumber[fixed,precision=1,assume math mode=true]{\tick}},
+  ymajorgrids,grid style={gray!18},axis line style={black!38},tick style={black!38},
+  enlarge y limits=.13,
+  legend columns=3,legend style={at={(.5,1.02)},anchor=south,draw=none},
+  title style={yshift=4mm}
+]
+\addplot[pine,thick,no marks] table[col sep=comma,x=drive_cycles,y=volume_deviation_pct]{data/volume_width_12.csv};
+\addlegendentry{h = 12}
+\addplot[indigo,thick,no marks] table[col sep=comma,x=drive_cycles,y=volume_deviation_pct]{data/volume_width_24.csv};
+\addlegendentry{h = 24}
+\addplot[plum,thick,no marks] table[col sep=comma,x=drive_cycles,y=volume_deviation_pct]{data/volume_width_48.csv};
+\addlegendentry{h = 48}
+\draw[black!40,densely dashed] (rel axis cs:0.1578947,0) -- (rel axis cs:0.1578947,1);
+\draw[black!40,densely dashed] (rel axis cs:0.5789474,0) -- (rel axis cs:0.5789474,1);
+\end{axis}
+\end{tikzpicture}
+\end{document}

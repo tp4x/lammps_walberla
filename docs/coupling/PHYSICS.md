@@ -112,3 +112,85 @@ This check verifies the reference mapping and drive conversion. The acoustic imp
 For a plane piston with small displacement, linear acoustics permits prescribing the normal fluid velocity on the mean wall plane. With A=0.1, f=0.0536411 and c_LB=7.928 in MD units, the piston Mach number is 0.0126, displacement amplitude A/(2πf) is 0.297 and LB wavelength is 147.8. A rigid far wall gives a pressure antinode and normal velocity node. In a uniform lossless reference tube with that termination the complex pressure shape is proportional to cos(k(L−x)) and velocity to sin(k(L−x)), where k=2πf/c. The coupled tube can also reflect at its internal interfaces.
 
 In LBWalberlaImpl.hpp the push update streams, applies the stationary reconstruction on both x faces and then sets all xmin populations to equilibrium with the local density and prescribed velocity. The setter preserves local density at that instant but discards outgoing nonequilibrium information. The fixed-plane drive generates sound. Quantitative validation of its impedance and mass response remains open. The driven MD pressure and particle-count drift has no established causal attribution. A homogeneous LB-only cavity with the same walls provides a source calibration before interpreting transmission across MD–LBM interfaces.
+
+### Independent acoustic and pressure references
+
+The stress unit conversion in MDLBM is consistent with the density and
+velocity units. In MD units the multiplier for lattice stress is
+`S = (rho_MD_ref / rho_LB_ref) * (dx / dt_LB)^2`. The constraint
+`c_LB^2 = p_MD_ref / rho_MD_ref` comes from identifying the unshifted
+lattice equilibrium pressure with the absolute DPD pressure.
+
+A local continuum EOS matched in pressure and slope can instead use
+`p_phys = p_MD_ref + c_target^2 * (rho_phys - rho_MD_ref)`. Set
+`dt_LB = dx / (sqrt(3) * c_target)`. For the full momentum flux tensor
+the conversion is `Pi_phys = S * Pi_LB + (p_MD_ref - rho_MD_ref *
+c_target^2) * I`. Use the inverse for MD-to-LB conversion. The constant
+changes the diagonal baseline, leaving shear flux and advective terms
+with their original multiplicative conversion. A different lattice
+reference density alone cancels out of the converted pressure when the
+physical reference density is held fixed.
+
+At rho=4 and c_target=6.861147 the raw LB equilibrium pressure represents
+188.3014 MD units. The fresh-seed pressure 90.357681 implies a physical
+pressure offset of about -97.944 MD units. For dx=1 and nmd=10 the MD
+step would be approximately 0.008415. This is a proposed linear EOS
+matching model. It needs consistent treatment of both exchange directions,
+including the streamed normal flux target and its inverse population
+edit, OBMD handoff and physical pressure diagnostics. Verify the raw
+stationary flux at the actual measurement cut before applying the offset.
+LB population reconstruction and outlet calculations should use lattice
+variables. Higher moments need a closure in lattice variables and should
+not receive an arbitrary pressure offset. Validate the proposed model
+with an unforced reference followed by a weak pulse and a driven run.
+
+MDLBM accepts `pressure_offset_md` on `fix wlblmp` for shared normal
+link flux in post-stream EQ or US. The default offset is zero. The offset
+sets the initial OBMD handoff, shifts the MD diagonal tensor into lattice
+units before the shared closure, and shifts physical normal diagnostics
+and the OBMD target back out. The population edit uses the inverse map.
+The experimental input is under `tests/us_pressure_offset_20261120`.
+
+With paired tapered relaxation enabled, the experimental
+`MULTIXSCALE_WIDE_LEFT_FACE_RELAXATION=1` uses six left LBM planes with
+linear weights from 1 to 1/6. The amplitude accounts for the weighted
+mass of all six planes and the response of the two-bin face estimate.
+MD receives the opposite applied impulse. The axial population swap
+preserves each plane's density and raw second moments. The stencil
+excludes the driven wall and retains the positivity limit.
+
+The retuned ultrasound tests use x bins of width dx and the full
+transverse section for both solvers. MD profiles average equal-mass bead
+velocities; LBM output averages node velocities. The paired constraint
+uses mass-weighted velocity in the nearest two MD bins and LBM planes
+at the same update step. This sampling footprint is separate from the
+spatial footprint of the applied kick. The optional six-bin MD cosine
+taper normalizes its weights so the two-bin extrapolation has unit
+response. The weighted mass then gives the correct opposite impulse.
+
+### Experimental left-face derivative feedback (ultrasound)
+
+With unit-spaced bin indices counted away from the left interface, a quadratic
+continuation gives the MD derivative times dx as -2u0+3u1-u2. The left LBM
+derivative has the opposite stencil sign because its indices run toward
+decreasing x. Evaluate both after paired velocity relaxation. In the four left
+ROI bins apply velocity changes proportional to (1,3,-r,-r), where
+r=(m0+3m1)/(m2+m3) uses the instantaneous global bin masses. This yields zero
+net impulse, zero change in the linear face estimate 1.5u0-0.5u1, and derivative
+response (7+r)/dx times the proportionality coefficient. Derivative matching
+is an experimental smoothness constraint, not an additional normal-flux law.
+It redistributes momentum locally and can change acoustic transmission even
+with zero net impulse. The finite-difference comparison at x=7 must distinguish
+a derivative inferred at the common face from adjacent slopes centered at
+x=6 and x=8. No free interior left LBM planes remain between the six-plane taper
+and the driven plane in the 40-cell reference geometry.
+
+### Tangential traction in the production Couette overlap
+
+For steady planar Newtonian flow the viscous shear traction is proportional to dynamic viscosity times the transverse velocity gradient. Comparing slopes requires dynamic viscosity at the sampled density and temperature, and negligible mean normal advection or a separate measurement of its momentum flux. The production periodic DPD calibration matched *kinematic* viscosities at the reference state. Buffer forcing, particle exchange, storage and temperature or density drift can invalidate a comparison made solely from the input viscosities.
+
+In the 40 × 20 × 20 case, MD profiles start/end at x=11/29 while the measured streamed LB cuts are at x=10/30. The archived nominal load at steps 19,001–24,000 was 0.18059/0.19920 versus an actual link flux of 0.05661/0.06599. The OBMD accumulator corroborated application of the nominal load. In direct tangential relaxation mode the MD interface separately receives a particle velocity impulse J. For a control volume ending on the active reservoir link, the requested OBMD impulse over the next coupling interval is s A Δt Π_link − J (s is + on the left and − on the right). For a control volume including the reconstructed plane its measured momentum change must also be deducted. The per-interval check covers these specific channels. A full domain balance also requires particle exchange, wall impulse and endpoint storage. See tests/shear_reservoir_budget_20261122 under scaling_mar2026.
+
+The production shear deck uses nbuf=floor(6400 α) beads at reference density and fix obmd regulates toward α nbuf per buffer. The resulting target fraction is approximately α². Compare measured counts and insertion/deletion rates to determine what the controller actually achieves.
+
+An LBM pressure boundary sets density through the EOS. The exterior normal momentum flux includes the contribution from normal flow, so pressure and normal momentum flux are distinct. The pressure-ended Couette option imposes both end densities at one and prescribes the net streamed exterior xy traction. Two independent even population combinations use mirror-x outgoing populations with a weighted density increment. For periodic transverse directions, the resulting plane-integrated force has the same signed xy flux at both ends, and acts in opposing y directions on the fluid. These boundary conditions permit normal mass exchange and do not constrain the mean transverse translation. A pressure-stationary MD core can have nonzero normal flow.

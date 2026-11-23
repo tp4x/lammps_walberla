@@ -1,0 +1,8 @@
+{
+  "aij": 56.4,
+  "target_temperature": 0.1,
+  "mean_temperature": 0.10008225899999999,
+  "target_pressure": 90.35768100990099,
+  "mean_pressure": 90.35768100990099,
+  "pressure_sample_sd": 0.05038643866051632
+}

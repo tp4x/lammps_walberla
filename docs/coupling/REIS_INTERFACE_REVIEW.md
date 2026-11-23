@@ -327,3 +327,181 @@ The current analytical plotting reference assumes a rigid end and
 must use a matched impedance termination for an outlet comparison.
 This is an untested discrete proposal for normal incidence. See
 [Izquierdo and Fueyo](https://doi.org/10.1103/PhysRevE.78.046707).
+
+## Second order face closure, 2026-11-19
+
+Krastins et al., Table 2, groups moments by their coefficients on the
+five unknown D3Q19 face populations. Map the paper to the code by the
+velocity monomials, since PDF numbering and face names differ. The paper's
+outer west face has incoming c_x=+1. The bridge calls the left internal
+face West and replaces c_x=−1 populations entering the left LB reservoir
+from the MD side. The right internal face replaces c_x=+1. The transverse
+even moments have the same coefficient identities on both faces.
+
+The legacy set Πxx, Πxy, Πxz, Sxxyy, Sxxzz is independent. At rest with
+matched MD and LB pressure but different mapped densities, its Gaussian
+fourth moment target P²/ρ_MD need not equal the D3Q19 value ρ_LB/9.
+For ρ_LB=1.11 and ρ_MD=3.122/3 in lattice units, the values are about
+0.13155 and 0.12333. The closure can force a population redistribution
+at an otherwise consistent LB equilibrium.
+
+The opt-in `MULTIXSCALE_SECOND_ORDER_FACE` path selects Πxx, Πxy, Πxz,
+Πyy, and Πzz. The first three carry the shared traction as before. The
+last two are the arithmetic mean of MD and LB transverse diagonal flux
+components. This adapts Reis's moment choice to a traction interface.
+His velocity and pressure conditions use different constraints and
+would not preserve all three prescribed traction components. Density and
+normal momentum share the Πxx class. Tangential momentum components share
+the Πxy and Πxz classes, so selecting them in addition would overconstrain
+the five incoming PDFs.
+
+The bridge runs its existing forward moment transform at each applied node
+and supplies Sxxyy* = Πyy* − (Πyy−Sxxyy)_before, similarly in z.
+The subtracted quantity uses only c_x=0 populations and is unchanged by
+the reconstruction. This uses the existing kernel without editing it.
+Face diagnostics check the achieved lower-order targets when enabled. A
+standalone D3Q19 matrix calculation using 1,000 positive population sets
+per orientation found full rank and maximum residual 2.22e−16 for each
+orientation. The reconstruction still couples mass and normal momentum
+edits, so the separate control-volume conservation audit remains needed.
+
+Build 5457852 and dependent 40×10×10 smoke 5457853 use the dedicated
+`tests/reis_second_order_face_20261119` case. The smoke reuses the
+equilibrated seed and settings from control 5457813.
+
+Both jobs completed with exit code 0 and the smoke manifest matches the
+rebuilt bridge and executable. In the 40×10×10 comparison, the maximum
+moment residual was 1.11e−16 for both closures. The minimum face
+population rose from 0.01215 to 0.01881. Reservoir mass drift from the
+US switch to the endpoint changed from −23.91% to −12.70%. The
+eight-cycle adjacent-bin fundamental velocity differences, left/right
+in MD units, changed from 0.0631/0.0587 to 0.0769/0.0602. Sampling
+variation across the four-cycle blocks remains large. This run verifies
+the constraints and numerical feasibility. It does not establish improved
+transmission or conservation, so the new closure remains opt-in.
+
+## Legacy profile comparison and normal velocity relaxation
+
+The scripts in `scaling_mar2026/legacy_analysis/` use nmd=28,
+24 LB updates per period, and phase zero at MD step 28 for their original
+runs. Their stride and phase-origin logic agrees with the current
+plotter once the actual drive start and period are supplied. The two
+velocity unit conventions are equivalent: legacy converts MD velocity
+to LB units, and the current plotter converts LB to MD units. Legacy
+velocity displays the full MD span including both overlap buffers,
+omits the imposed piston node, and averages raw velocity independently
+at each selected phase. The current plot uses matched whole cycles,
+subtracts the local cycle mean, and shows MD inside the ROI. Legacy
+density uses the ROI and plots relative density perturbation about
+each bin's own mean. That normalization does not show mean density
+or absolute mass drift.
+
+In the completed nmd20 follow-up, the same 128 retained cycles were
+used to regenerate both views. At phases 0.25 and 0.75 the nearest
+left-bin oscillatory differences (LB minus MD) were −0.03442 and
++0.03596 MD velocity units. Simple two- and three-bin extrapolations
+to the same face location give −0.03578/−0.03695 and
++0.03924/+0.03744. These are estimates sensitive to the local model,
+but the sign reversal and magnitude survive the change of sampling
+coordinate. At the right face the raw adjacent-bin values are about
+−0.026 at both phases and the oscillatory component is at most 0.005
+in these same-coordinate fits. The eight-cycle reduced tests are
+noisier. The second-order case gives about −0.086 to −0.096 at phase
+0.25 on the left and +0.044 to +0.045 at phase 0.75. The reusable
+comparison script and figures are under the test case directories.
+
+A possible research test is symmetric relaxation as an exchange
+impulse. For effective adjoining control volumes with masses M_MD and
+M_LB and normal velocities extrapolated to the same plane and time,
+use theta=1−exp(−dt_LB/tau), and apply
+J=theta (u_MD−u_LB)/(1/M_MD+1/M_LB) to LB and −J to MD. The isolated
+correction reduces the jump by factor 1−theta and preserves total
+momentum. With consistent control volumes, theta=1 equalizes the
+two velocities in this idealized correction. It removes relative
+kinetic energy, which must be treated as added dissipation and measured
+in a wave transmission test. Fitted velocities and actual controlled
+means can differ, so a measured response is needed before interpreting
+tau as a physical timescale.
+
+The five incoming populations cannot impose both normal traction and
+normal momentum independently. A separate LB axial-pair exchange,
+as in the existing acoustic option, changes jx while preserving mass
+and the even normal moment. If e is transferred from f_W to f_E, then
+Delta jx=2e, limited by −f_E < e < f_W. A coupled relaxation would
+return the negative of the actual limited impulse to MD at a consistent
+time center. The older acoustic option omitted this return and failed
+positivity at nmd20 and nmd25. Relaxation alone does not account for
+streaming flux, particle transfer, or buffer storage. Those still
+belong in the control-volume ledger. The velocity and density of the
+two representations should also be checked separately when interpreting
+mass flux through the fixed interface.
+
+## Continuum-side normal relaxation following the 2007 flux scheme
+
+Delgado-Buscalioni and De Fabritiis (2007), Sec. III A–C and Eqs. 12,
+18–19, advance both fluids with a common oriented momentum flux.
+They add a small relaxation in the first continuum cell toward the
+MD velocity, with both velocities extrapolated to the interface,
+and average over a short window (one exchange interval in their runs).
+They explicitly discuss the impact of directly modifying particle
+velocities and choose the continuum-side correction. Their MD force
+and continuum mass-crossing bookkeeping are separate parts of the
+method. See [the paper](https://doi.org/10.1103/PhysRevE.76.036709).
+
+`MULTIXSCALE_BUSCALIONI_NORMAL_RELAXATION` is the test option for this
+strategy in our D3Q19 setup. The current MDLBM/OBMD stress exchange
+continues to set the traction. At each completed MD step during US,
+two half slabs adjacent to each ROI edge accumulate mass and momentum.
+One LBM update later, reduce the accumulators and extrapolate their
+mass-weighted velocities from the bin centers to the shared plane.
+On the continuum side, the reconstructed face plane and the next
+reservoir plane provide the extrapolate. There is one continuum
+sample per exchange interval. For face-plane velocity U1 and its
+reservoir neighbor U2, the face estimate is 1.5 U1 − 0.5 U2.
+A relaxation fraction α gives a requested first-plane
+velocity change (α/1.5)(U_MD,H − U_LB,H).
+
+The axial population exchange is mass neutral and leaves all six
+instantaneous second moments unchanged, including the three prescribed
+traction components. LBM receives the positivity-limited correction.
+MD receives its original stress force via OBMD, with no extra particle
+kick in this mode. Log the added LBM impulse as its own budget term:
+instantaneous traction preservation does not mean the next streamed
+link flux is unchanged. The signed molecular mass transfer rule and
+interval averaging of the stress in the paper are separate from this
+test and are not implemented by this velocity option.
+
+The preliminary `MULTIXSCALE_NORMAL_RELAXATION` path has an additional
+paired MD reaction and uses the two control-volume means. Its initial
+smoke results (5457866–5457868) are excluded: binary hashes show the
+incremental rebuild 5457864 reused the initial 5457860 library, and
+the logged updates were every MD step. The fixed implementation gates
+the callback explicitly by the coupled fix stride. The paper-style
+option is tested with rebuild 5457869, followed by control 5457877,
+weak α=0.05 5457878 and moderate α=0.20 5457879.
+
+Build 5457869 recompiled both libraries and relinked LAMMPS. All three
+simulations reached step 11680 with eight complete matched cycles.
+The Slurm scripts exited after an auxiliary plotting import failed.
+The plots and checks were regenerated from the saved frames after
+repairing the import. Both active cases recorded exactly 768 corrections
+(384 LB updates times two faces), and no limiter activations or direct
+MD impulses. The maximum reconstructed moment residual before the axial
+edit was 1.11e−16 in all cases. The axial populations' contributions to
+the prescribed second moments are identical, so the edit preserves them
+to roundoff.
+
+| Normal relaxation fraction | Min face PDF before the axial edit | Driven LB reservoir mass change | Median MD drive amplitude |
+| --- | ---: | ---: | ---: |
+| 0 | 0.01881 | −12.70% | 0.02377 |
+| 0.05 | 0.01415 | −29.09% | 0.01178 |
+| 0.20 | 0.02058 | −4.12% | 0.01961 |
+
+At fraction 0.20 the extrapolated left oscillatory gaps decrease in
+magnitude at both quarter phases. The right driven gap grows at phase
+0.75. MD response amplitude decreases, so improved agreement near the
+left face does not establish improved transmission. The supplemental LB
+impulse over the driven stage is −316.03 and +685.91 MD momentum units
+for 0.05 and 0.20 respectively across both faces. Assess this contribution
+with the measured streaming and buffer fluxes before scaling up or
+promoting the experiment.
