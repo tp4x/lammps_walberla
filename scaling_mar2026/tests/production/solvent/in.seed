@@ -1,0 +1,21 @@
+units lj
+boundary p p p
+atom_style atomic
+comm_modify vel yes
+region fluid block ${lo} ${hi} 0 ${width} 0 ${height} units box
+create_box 1 fluid
+lattice fcc 4.0
+create_atoms 1 box
+mass 1 1.0
+pair_style dpd ${temp} 1.0 12345
+pair_coeff * * ${aij} 9.0 1.0
+neighbor 0.4 bin
+neigh_modify delay 0 every 1
+timestep 0.0042
+velocity all create ${temp} 612483 mom yes dist gaussian
+fix integrate all nve
+thermo 500
+thermo_style custom step atoms temp press pe ke
+run 8000
+change_box all x final 0 ${length}
+write_data equilibrated.data

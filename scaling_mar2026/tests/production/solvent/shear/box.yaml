@@ -1,0 +1,7 @@
+simulation_box:
+  xlo: 0.0
+  xhi: 40.0
+  ylo: 0.0
+  yhi: 20.0
+  zlo: 0.0
+  zhi: 20.0

@@ -1,0 +1,25 @@
+units lj
+boundary p p p
+atom_style bond
+comm_modify vel yes
+pair_style dpd 0.1 1.0 12348
+bond_style harmonic
+special_bonds lj 1 1 1
+read_data network.data
+change_box all x final 67 173
+pair_coeff * * 56.4 9.0 1.0
+bond_coeff 1 15.0 0.5
+neighbor 0.4 bin
+neigh_modify delay 0 every 1
+group gel type 2
+compute edges gel reduce min x
+compute right gel reduce max x
+thermo 500
+thermo_style custom step atoms temp press c_edges c_right
+fix integrate all nve
+timestep 0.00368146525311965
+run 4000
+timestep 0.007362930506239301
+run 8000
+change_box all x final 0 240
+write_data equilibrated.data nocoeff

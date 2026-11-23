@@ -1,0 +1,9 @@
+"""Ultrasound reference timing in MD steps."""
+LB_STRIDE = 10
+EQ_STEPS = 3840
+PERIOD_LB = 128
+PERIOD = PERIOD_LB * LB_STRIDE
+DISCARD = 6
+CYCLES = 12
+AMPLITUDE = 0.20
+DPD_KBT = 0.1

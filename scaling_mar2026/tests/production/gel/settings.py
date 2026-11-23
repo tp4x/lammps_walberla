@@ -1,0 +1,9 @@
+"""Run lengths in MD steps unless otherwise noted."""
+LB_STRIDE = 10
+EQ_STEPS = 384 * LB_STRIDE
+PERIOD_LB = 128
+PERIOD = PERIOD_LB * LB_STRIDE
+DISCARD = 8
+CYCLES = 8
+AMPLITUDE = 0.20
+DPD_KBT = 0.1
