@@ -1,0 +1,3 @@
+618b90276bed0aed9a31435ddf9b2ef59c82684461bae83bf1d786cead0123b6  ../../tests/us_nmd20_long_20261118/equilibrated.data
+c42194a4fa52ea935bef106be84258ce009336d7a066830afb56ea9cda01d297  ../../tests/scaling_eq_current_smoke_20261121/md/medium/equilibrated.data
+282f0d28a1e9f02541a8822644246635baa37f4615a39f4cc62f570d68ef283f  ../../tests/scaling_eq_current_smoke_20261121/md/largest/equilibrated.data
