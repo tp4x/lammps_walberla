@@ -61,6 +61,12 @@ using Utils::Vector3i;
 
 static Vector3i mpi_shape;
 
+static double ramp_fraction(bigint step, bigint start, bigint duration)
+{
+  if (step < start) return 0.0;
+  return duration ? std::min(1.0, double(step-start)/duration) : 1.0;
+}
+
 // constructor 
 FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
   Fix(lmp, narg, arg)
@@ -93,6 +99,31 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
       !std::isfinite(lbm_density) || lbm_density <= 0.0 ||
       !std::isfinite(rho_md_ref) || rho_md_ref <= 0.0)
     error->all(FLERR, "Fix wlblmp requires positive finite density, spacing and coupling interval");
+  if (const char *mode = std::getenv("MULTIXSCALE_X_PRESSURE_TRACTION"))
+    x_pressure_traction = utils::logical(FLERR, mode, false, lmp);
+  const char *wall_start = std::getenv("MULTIXSCALE_SHEAR_START_MD");
+  const char *wall_ramp = std::getenv("MULTIXSCALE_SHEAR_RAMP_MD");
+  schedule_shear_walls = wall_start || wall_ramp;
+  if (schedule_shear_walls) {
+    if (flow_mode != "shear" || x_pressure_traction)
+      error->all(FLERR, "Scheduled shear wall velocity requires moving-wall shear mode");
+    if (wall_start) shear_start_md = utils::bnumeric(FLERR, wall_start, false, lmp);
+    if (wall_ramp) shear_ramp_md = utils::bnumeric(FLERR, wall_ramp, false, lmp);
+    if (shear_start_md < 0 || shear_ramp_md < 0)
+      error->all(FLERR, "Shear wall start and ramp must be nonnegative MD step counts");
+  }
+  if (x_pressure_traction) {
+    if (gpu_backend || flow_mode != "shear" || lbm_density != 1.0 || std::getenv("MULTIXSCALE_SLIT_Y"))
+      error->all(FLERR, "Outer pressure/traction requires CPU shear mode, periodic transverse directions and LB reference density 1");
+    if (const char *value = std::getenv("MULTIXSCALE_X_SHEAR_STRESS_MD"))
+      x_shear_stress_md = utils::numeric(FLERR, value, false, lmp);
+    if (const char *value = std::getenv("MULTIXSCALE_X_TRACTION_START_MD"))
+      traction_start_md = utils::bnumeric(FLERR, value, false, lmp);
+    if (const char *value = std::getenv("MULTIXSCALE_X_TRACTION_RAMP_MD"))
+      traction_ramp_md = utils::bnumeric(FLERR, value, false, lmp);
+    if (traction_start_md < 0 || traction_ramp_md < 0 || !std::isfinite(x_shear_stress_md))
+      error->all(FLERR, "Invalid outer pressure/traction switch, ramp or target");
+  }
   const char *relaxation = std::getenv("MULTIXSCALE_NORMAL_RELAXATION");
   if (const char *continuum = std::getenv("MULTIXSCALE_BUSCALIONI_NORMAL_RELAXATION")) {
     if (relaxation) error->all(FLERR, "Select only one normal velocity relaxation mode");
@@ -154,6 +185,15 @@ FixWLBLMP::FixWLBLMP(LAMMPS *lmp, int narg, char **arg) :
   if (relaxation_via_obmd &&
       (flow_mode != "shear" || !(shear_normal_relaxation || tangential_relaxation_active())))
     error->all(FLERR, "OBMD relaxation routing requires paired relaxation in shear mode");
+  if (const char *budget = std::getenv("MULTIXSCALE_STREAMED_SHEAR_BUDGET")) {
+    if (strcmp(budget, "reservoir") == 0) shear_budget = ShearBudget::Reservoir;
+    else if (strcmp(budget, "layer") == 0) shear_budget = ShearBudget::ReservoirWithLayer;
+    else error->all(FLERR, "Streamed shear budget must be reservoir or layer");
+    if (!std::getenv("MULTIXSCALE_STREAMED_SHEAR_TRACTION") ||
+        !tangential_relaxation_active() || relaxation_via_obmd ||
+        std::getenv("MULTIXSCALE_IMPOSE_SHEAR_FLUX") || std::getenv("MULTIXSCALE_SLIT_Y"))
+      error->all(FLERR, "Shear budget requires periodic transverse faces, streamed traction and direct tangential relaxation");
+  }
   if (tangential_relaxation_active() || shear_normal_relaxation) {
     if (!std::getenv("MULTIXSCALE_POST_STREAM"))
       error->all(FLERR, "Shear velocity relaxation requires post-stream coupling");
@@ -355,12 +395,14 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   const double shear_lbu = flow_mode == "shear" ? (shear_configured ? shear_velocity_md * lb_time / dx : 0.04) : 0.0;
   if (frequency_lbu >= 0.5)
     error->all(FLERR, "Ultrasound frequency must be below the LB Nyquist frequency");
-  lb->set_flow_parameters(amplitude_lbu, frequency_lbu, shear_lbu);
+  const double initial_shear = schedule_shear_walls ?
+      shear_lbu * ramp_fraction(update->ntimestep, shear_start_md, shear_ramp_md) : shear_lbu;
+  lb->set_flow_parameters(amplitude_lbu, frequency_lbu, initial_shear);
   if (comm->me == 0)
     std::cout << "WLBLMP units: LB_dt=" << lb_time << " rho_MD=" << rho_md_ref
               << " reference_pressure_MD=" << pxxL_to_obmd
               << " US_velocity_LB=" << amplitude_lbu << " US_frequency_LB=" << frequency_lbu
-              << " shear_velocity_LB=" << shear_lbu << std::endl;
+              << " shear_velocity_LB=" << initial_shear << std::endl;
 
   if (comm->me == 0)
     std::cout << "WLBLMP flow mode = "
@@ -509,6 +551,10 @@ void FixWLBLMP::init()
 
 void FixWLBLMP::setup(int /*vflag*/)
 {
+  if (shear_budget == ShearBudget::ReservoirWithLayer)
+    for (int side : {0, 1})
+      for (int component : {1, 2})
+        previous_layer_momentum[side][component] = layer_momentum(side, component);
   modify->addstep_compute_all(update->ntimestep + nevery);
 }
 
@@ -553,6 +599,16 @@ void FixWLBLMP::communicate_lb_ghosts()
 void FixWLBLMP::integrate_lb()
 {
   const CouplingProfile::Scope timer(CouplingProfile::LB_INTEGRATE, update->ntimestep);
+  if (x_pressure_traction) {
+    const double fraction = ramp_fraction(update->ntimestep, traction_start_md, traction_ramp_md);
+    const double stress_to_md = (rho_md_ref / lbm_density) * std::pow(dx / (nevery * update->dt), 2);
+    lb->set_x_pressure_traction(fraction * x_shear_stress_md / stress_to_md, update->ntimestep);
+  }
+  if (schedule_shear_walls) {
+    const double target = shear_configured ? shear_velocity_md * nevery * update->dt / dx : 0.04;
+    const double fraction = ramp_fraction(update->ntimestep, shear_start_md, shear_ramp_md);
+    lb->set_flow_parameters(0.0, 0.0, target * fraction);
+  }
   lb->integrate();
 }
 
@@ -577,6 +633,7 @@ void FixWLBLMP::end_of_step()
       }
     }
     communicate_lb_ghosts();
+    if (std::getenv("MULTIXSCALE_TRACE_SHEAR_BUDGET")) trace_shear_storage("end");
     output();
   }
   // Keep the existing compute scheduling for the stress sampler.
@@ -601,6 +658,68 @@ void FixWLBLMP::sample_relaxation_velocity(int component)
       const int bin = 4 * side + (near ? 0 : 2);
       relaxation_samples[bin] += mass;
       relaxation_samples[bin+1] += mass * atom->v[i][component];
+    }
+  }
+}
+
+// Momentum in the reconstructed overlap cells, in MD units. Each node is
+// visited on its owner. This retains density-velocity covariance across y,z.
+double FixWLBLMP::layer_momentum(int side, int component) const
+{
+  const auto &lo = side == 0 ? intL_lo : intR_lo;
+  const auto &hi = side == 0 ? intL_hi : intR_hi;
+  double momentum = 0.0;
+  for (int x = lo[0]; x < hi[0]; ++x)
+    for (int y = lo[1]; y < hi[1]; ++y)
+      for (int z = lo[2]; z < hi[2]; ++z) {
+        const Vector3i node{x, y, z};
+        const auto rho = lb->get_node_density(node);
+        if (rho) momentum += *rho * (*lb->get_node_velocity(node))[component];
+      }
+  MPI_Allreduce(MPI_IN_PLACE, &momentum, 1, MPI_DOUBLE, MPI_SUM, world);
+  return momentum * (rho_md_ref / lbm_density) * std::pow(dx, 4) / (nevery * update->dt);
+}
+
+// Raw PDF moments in the two active LB reservoirs (excluding wall planes)
+// and in their two reconstruction layers. Units are those of MD.
+void FixWLBLMP::trace_shear_storage(const char *stage) const
+{
+  using Stencil = walberla::stencil::D3Q19;
+  const std::array<int, 4> lo{1, intL_lo[0], intR_lo[0], intR_hi[0]};
+  const std::array<int, 4> hi{intL_lo[0], intL_hi[0], intR_hi[0],
+                              params.grid_dimensions[0] - 1};
+  std::array<double, 16> moments{};
+  for (std::size_t region = 0; region < lo.size(); ++region) {
+    for (int x = lo[region]; x < hi[region]; ++x)
+      for (int y = 0; y < params.grid_dimensions[1]; ++y)
+        for (int z = 0; z < params.grid_dimensions[2]; ++z) {
+          const auto pop = lb->get_node_population(Vector3i{x, y, z});
+          if (!pop) continue;
+          const std::size_t k = 4 * region;
+          for (std::size_t q = 0; q < Stencil::Size; ++q) {
+            const auto dir = Stencil::dir[q];
+            const double f = (*pop)[q];
+            moments[k] += f;
+            moments[k + 1] += f * walberla::stencil::cx[dir];
+            moments[k + 2] += f * walberla::stencil::cy[dir];
+            moments[k + 3] += f * walberla::stencil::cz[dir];
+          }
+        }
+  }
+  MPI_Allreduce(MPI_IN_PLACE, moments.data(), moments.size(), MPI_DOUBLE, MPI_SUM, world);
+  if (comm->me == 0) {
+    const double mass_scale = (rho_md_ref / lbm_density) * dx * dx * dx;
+    const double momentum_scale = mass_scale * dx / (nevery * update->dt);
+    std::ofstream trace("LBM_ShearBudgetStorage.out", std::ios::app);
+    if (trace.tellp() == 0)
+      trace << "# step stage region (0=left reservoir,1=left layer,2=right layer,3=right reservoir)"
+               " mass px py pz (MD units)\n";
+    trace.precision(17);
+    for (std::size_t region = 0; region < lo.size(); ++region) {
+      const std::size_t k = 4 * region;
+      trace << update->ntimestep << ' ' << stage << ' ' << region << ' '
+            << mass_scale * moments[k] << ' ' << momentum_scale * moments[k+1] << ' '
+            << momentum_scale * moments[k+2] << ' ' << momentum_scale * moments[k+3] << '\n';
     }
   }
 }
@@ -768,8 +887,33 @@ void FixWLBLMP::relax_interface_velocity(int component)
       }
     }
 
-    if (std::getenv("LB_COUPLING_DIAGNOSTICS")) {
+    const bool budget = tangential && shear_budget != ShearBudget::Off;
+    if (budget || std::getenv("LB_COUPLING_DIAGNOSTICS"))
       MPI_Allreduce(MPI_IN_PLACE, &md_impulse, 1, MPI_DOUBLE, MPI_SUM, world);
+
+    if (budget) {
+      double storage = 0.0;
+      if (shear_budget == ShearBudget::ReservoirWithLayer) {
+        const double current = layer_momentum(side, component);
+        storage = current - previous_layer_momentum[side][component];
+        previous_layer_momentum[side][component] = current;
+      }
+      const double signed_area_time = (side == 0 ? 1.0 : -1.0) * domain->yprd * domain->zprd *
+                                     nevery * update->dt;
+      double &held = component == 1 ? (side == 0 ? pxyL_to_obmd : pxyR_to_obmd)
+                                    : (side == 0 ? pxzL_to_obmd : pxzR_to_obmd);
+      const double link_impulse = held * signed_area_time;
+      held -= (md_impulse + storage) / signed_area_time;
+      if (comm->me == 0 && std::getenv("LB_COUPLING_DIAGNOSTICS")) {
+        std::ofstream ledger("ShearBudget.out", std::ios::app);
+        if (ledger.tellp() == 0)
+          ledger << "# step side component link_impulse direct_md_impulse layer_change held_nominal_impulse\n";
+        ledger.precision(17);
+        ledger << update->ntimestep << ' ' << side << ' ' << component << ' ' << link_impulse
+               << ' ' << md_impulse << ' ' << storage << ' ' << held * signed_area_time << '\n';
+      }
+    }
+    if (std::getenv("LB_COUPLING_DIAGNOSTICS")) {
       if (log) {
         log << update->ntimestep << ' ' << side << ' ';
         if (tangential) log << component << ' ';
@@ -864,6 +1008,7 @@ void FixWLBLMP::post_force(int vflag)
 
   const bigint step = update->ntimestep;
   const bool trace_streamed_flux = std::getenv("MULTIXSCALE_TRACE_STREAMED_FLUX");
+  const bool trace_shear_budget = std::getenv("MULTIXSCALE_TRACE_SHEAR_BUDGET");
   const bool use_streamed_flux = std::getenv("MULTIXSCALE_STREAMED_SHEAR_TRACTION");
   const bool impose_streamed_flux = std::getenv("MULTIXSCALE_IMPOSE_SHEAR_FLUX");
   const bool impose_normal_flux = std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
@@ -900,6 +1045,9 @@ void FixWLBLMP::post_force(int vflag)
   if ((trace_streamed_flux || use_streamed_flux || impose_streamed_flux) &&
       (flow_mode != "shear" || !std::getenv("MULTIXSCALE_POST_STREAM")))
     error->all(FLERR, "Streamed shear traction requires post-stream shear coupling");
+  if (trace_shear_budget &&
+      (!use_streamed_flux || shear_budget == ShearBudget::Off || impose_streamed_flux))
+    error->all(FLERR, "Shear budget trace requires the streamed shear impulse budget");
 
   const bool write_vtk = vtk_output && (
       (step == 0) ||
@@ -934,6 +1082,28 @@ void FixWLBLMP::post_force(int vflag)
           trace << step << ' ' << mass_to_md * left_mass[0] << ' '
                 << mass_to_md * left_mass[1] << ' ' << mass_to_md * right_mass[1]
                 << ' ' << mass_to_md * right_mass[0] << '\n';
+        }
+      }
+      if (trace_shear_budget) {
+        trace_shear_storage("stream");
+        const std::array<int, 6> cuts{1, intL_lo[0], intL_hi[0], intR_lo[0],
+                                      intR_hi[0], params.grid_dimensions[0] - 1};
+        const double dt_lb = nevery * update->dt;
+        const double impulse_scale = domain->yprd * domain->zprd * rho_md_ref / lbm_density *
+                                     dx * dx / dt_lb;
+        const double mass_scale = (rho_md_ref / lbm_density) * dx * dx * dx;
+        for (std::size_t i = 0; i < cuts.size(); ++i) {
+          std::array<double, 2> mass{};
+          const auto flux = lb->streamed_momentum_flux(cuts[i], &mass);
+          if (comm->me == 0) {
+            std::ofstream trace("LBM_ShearBudgetLinks.out", std::ios::app);
+            if (trace.tellp() == 0)
+              trace << "# step cut_index Jx Jy Jz M_plus_x M_minus_x (MD units)\n";
+            trace.precision(17);
+            trace << step << ' ' << cuts[i] << ' ' << impulse_scale * flux[2] << ' '
+                  << impulse_scale * flux[0] << ' ' << impulse_scale * flux[1] << ' '
+                  << mass_scale * mass[0] << ' ' << mass_scale * mass[1] << '\n';
+          }
         }
       }
       communicate_lb_ghosts();

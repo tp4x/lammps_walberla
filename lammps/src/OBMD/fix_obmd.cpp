@@ -63,6 +63,8 @@ enum { MOVEATOM, MOVEMOL };    // movemode
 
 #define EPSILON 1.0e-6
 
+#include <algorithm>
+
 namespace {
 
 void initialize_output_file(const char *filename, const char *header)
@@ -310,6 +312,7 @@ int FixObmdMerged::setmask()
   int mask = 0;
   mask |= PRE_EXCHANGE;
   mask |= POST_FORCE;
+  if (trace_buffer_momentum) mask |= POST_INTEGRATE | END_OF_STEP;
   return mask;
 }
 
@@ -398,6 +401,11 @@ void FixObmdMerged::init()
   iregion6 = domain->get_region_by_id(idregion6);    // INSERTION RIGHT
   if (!iregion6) error->all(FLERR, "Region ID for fix obmd does not exist");
 
+  if (trace_buffer_momentum &&
+      (mode != ATOM || !utils::strmatch(update->integrate_style, "^verlet") ||
+       domain->triclinic || iregion->extent_xhi >= iregion2->extent_xlo ||
+       iregion5->extent_xhi > iregion->extent_xhi || iregion6->extent_xlo < iregion2->extent_xlo))
+    error->all(FLERR, "Buffer momentum diagnostic requires atomic Verlet dynamics, disjoint x buffers and insertion outside the ROI");
   if (conserve_face_mass &&
       (!slit_y || !coupled || nfreq != 1 ||
        !utils::strmatch(update->integrate_style, "^verlet") ||
@@ -538,12 +546,104 @@ void FixObmdMerged::setup(int vflag)
           "# step left_inserted left_deleted right_inserted right_deleted left_buffer_atoms right_buffer_atoms\n");
   }
 
+  if (trace_buffer_momentum && !ledger_initialized) {
+    if (comm->me == 0)
+      initialize_output_file("OBMD_BufferMomentum.out",
+          "# step side mass px py pz cross_m cross_px cross_py cross_pz "
+          "ins_m ins_px ins_py ins_pz del_m del_px del_py del_pz "
+          "deleted_return_x deleted_return_y deleted_return_z total_kick_x total_kick_y total_kick_z "
+          "nominal_kick_x nominal_kick_y nominal_kick_z routed_kick_x routed_kick_y routed_kick_z\n");
+    sample_buffer_momentum();
+    ledger_initialized = true;
+  }
   if (utils::strmatch(update->integrate_style, "^verlet")) post_force(vflag);
 }
 
 /* ----------------------------------------------------------------------
    perform particle/molecule insertions/deletions
 ------------------------------------------------------------------------- */
+int FixObmdMerged::buffer_side(double x) const
+{
+  if (x < iregion->extent_xhi) return 0;
+  if (x >= iregion2->extent_xlo) return 1;
+  return -1;
+}
+
+void FixObmdMerged::tally_particle(int side, int column, int i, double sign)
+{
+  if (side < 0) return;
+  const double mass = sign * (atom->rmass ? atom->rmass[i] : atom->mass[atom->type[i]]);
+  buffer_ledger[side][column] += mass;
+  for (int d = 0; d < 3; ++d)
+    buffer_ledger[side][column+1+d] += mass * atom->v[i][d];
+}
+
+void FixObmdMerged::post_integrate()
+{
+  // In velocity Verlet x is new, v is at half time and f still describes
+  // the old positions. Count crossings before migration, deletion or insertion.
+  const double half_dt = 0.5 * update->dt * force->ftm2v;
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (!(atom->mask[i] & groupbit)) continue;
+    const double x = atom->x[i][0];
+    const int old_side = buffer_side(x - update->dt * atom->v[i][0]);
+    const int new_side = buffer_side(x);
+    if (old_side != new_side) {
+      tally_particle(old_side, Crossing, i, 1.0);
+      tally_particle(new_side, Crossing, i, -1.0);
+    }
+    if (old_side >= 0)
+      for (int d = 0; d < 3; ++d)
+        buffer_ledger[old_side][TotalKick+d] += half_dt * atom->f[i][d];
+  }
+  tally_obmd_half_kick(half_dt);
+}
+
+void FixObmdMerged::tally_obmd_half_kick(double half_dt)
+{
+  for (int side = 0; side < 2; ++side) {
+    for (int d = 0; d < 3; ++d) {
+      buffer_ledger[side][ReturnedImpulse+d] += half_dt * returned_force[side][d];
+      buffer_ledger[side][NominalImpulse+d] += half_dt * nominal_force[side][d];
+      buffer_ledger[side][RoutedImpulse+d] += half_dt * routed_force[side][d];
+    }
+  }
+}
+
+void FixObmdMerged::end_of_step()
+{
+  const double half_dt = 0.5 * update->dt * force->ftm2v;
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (!(atom->mask[i] & groupbit)) continue;
+    const int side = buffer_side(atom->x[i][0]);
+    if (side >= 0)
+      for (int d = 0; d < 3; ++d)
+        buffer_ledger[side][TotalKick+d] += half_dt * atom->f[i][d];
+  }
+  tally_obmd_half_kick(half_dt);
+  if (update->ntimestep % 100 == 0) sample_buffer_momentum();
+}
+
+void FixObmdMerged::sample_buffer_momentum()
+{
+  for (auto &row : buffer_ledger) std::fill(row, row+4, 0.0);
+  for (int i = 0; i < atom->nlocal; ++i) {
+    if (atom->mask[i] & groupbit)
+      tally_particle(buffer_side(atom->x[i][0]), Storage, i, 1.0);
+  }
+  double global[2][LedgerSize]{};
+  MPI_Reduce(buffer_ledger, global, 2*LedgerSize, MPI_DOUBLE, MPI_SUM, 0, world);
+  if (comm->me == 0) {
+    std::ofstream trace("OBMD_BufferMomentum.out", std::ios::app);
+    trace.precision(17);
+    for (int side = 0; side < 2; ++side) {
+      trace << update->ntimestep << ' ' << side;
+      for (double value : global[side]) trace << ' ' << value;
+      trace << '\n';
+    }
+  }
+}
+
 void FixObmdMerged::tally_roi_crossings()
 {
   const double planes[2] = {iregion->extent_xhi, iregion2->extent_xlo};
@@ -718,6 +818,10 @@ if (coupled == 1) {
 
   // area of the buffer - ROI interface
   double area = ly * lz;
+  if (trace_buffer_momentum) {
+    pressure_force[0] = pxxL * area;
+    pressure_force[1] = -pxxR * area;
+  }
 
   simulation_time += update->dt;
 
@@ -1082,6 +1186,8 @@ double del_xmax_local = -1.0e100;
   for (i = nlocal - 1; i >= 0; i--) {
     if (mark[i]) {
       const bool left = x[i][0] < 0.5 * (boxh + boxl);
+      if (trace_buffer_momentum && (atom->mask[i] & groupbit))
+        tally_particle(buffer_side(x[i][0]), Deletion, i, 1.0);
       if (trace_face_mass) face_mass_local[left ? 2 : 3] += mass[type[i]];
       if (left) {
         vnewl[0] += mass[type[i]] * vel[i][0];
@@ -1424,6 +1530,8 @@ int success_count = 0;
               onemols[imol]->quat_external = quat;
               atom->add_molecule_atom(onemols[imol], m, n, maxtag_all);
             }
+            if (trace_buffer_momentum)
+              tally_particle(buffer_side(atom->x[n][0]), Insertion, n, 1.0);
             if (trace_face_mass) {
               const bool left = iregion_var == iregion5;
               face_mass_local[left ? 0 : 1] += atom->mass[atom->type[n]];
@@ -1529,6 +1637,12 @@ void FixObmdMerged::post_force(int vflag)
   const CouplingProfile::Scope timer(CouplingProfile::OBMD_POST_FORCE, update->ntimestep);
   if (update->ntimestep % nevery) { return; }
 
+  if (trace_buffer_momentum) {
+    for (auto &face : returned_force) std::fill(face, face+3, 0.0);
+    for (auto &face : nominal_force) std::fill(face, face+3, 0.0);
+    for (auto &face : routed_force) std::fill(face, face+3, 0.0);
+  }
+
   // Normalize the two face forces with one atom traversal and one reduction.
   double parallel_norm[2]{};
   g_par_global_pair_charged(iregion, iregion2, step_parallel, parallel_norm);
@@ -1539,22 +1653,14 @@ void FixObmdMerged::post_force(int vflag)
   if (relaxation_force[0]) reg_force_perp(vflag, iregion, relaxation_force[0], step_perp, true);
   if (relaxation_force[1]) reg_force_perp(vflag, iregion2, relaxation_force[1], step_perp, true);
 
-  // tangential forces only if non zero 
-    if (fabs(shearForce_left[0]) > EPSILON ||
-      fabs(shearForce_left[1]) > EPSILON ||
-      fabs(shearForce_left[2]) > EPSILON) {
-      //reg_force_perp(vflag, iregion3, shearForce_left, step_perp);
-      reg_force_perp(vflag, iregion, shearForce_left, step_perp);
+  if (fabs(shearForce_left[0]) > EPSILON || fabs(shearForce_left[1]) > EPSILON ||
+      fabs(shearForce_left[2]) > EPSILON)
+    reg_force_perp(vflag, use_shear_regions ? iregion3 : iregion, shearForce_left, step_perp);
 
-      }
-    if (fabs(shearForce_right[0]) > EPSILON ||
-      fabs(shearForce_right[1]) > EPSILON ||
-      fabs(shearForce_right[2]) > EPSILON) {
-    //reg_force_perp(vflag, iregion4, shearForce_right, step_perp);
-    reg_force_perp(vflag, iregion2, shearForce_right, step_perp);
+  if (fabs(shearForce_right[0]) > EPSILON || fabs(shearForce_right[1]) > EPSILON ||
+      fabs(shearForce_right[2]) > EPSILON)
+    reg_force_perp(vflag, use_shear_regions ? iregion4 : iregion2, shearForce_right, step_perp);
 
-  }
-  
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1774,9 +1880,29 @@ void FixObmdMerged::reg_force(int vflag, Region *region, double *momentumForce, 
     yval = momentumForce[1] * gloctmp / gtmp;
     zval = momentumForce[2] * gloctmp / gtmp;
 
+    // reg_force merges pressure and deletion loads in x. Attribute the
+    // increment relative to applying pressure alone at this same atom.
+    double without_deletion[3], normal_increment;
+    const int side = region == iregion ? 0 : 1;
+    if (trace_buffer_momentum) {
+      without_deletion[0] = f[i][0] + pressure_force[side] * gloctmp / gtmp;
+      normal_increment = without_deletion[0] - f[i][0];
+      without_deletion[1] = f[i][1];
+      without_deletion[2] = f[i][2];
+    }
+
     f[i][0] += xval;
     f[i][1] += yval;
     f[i][2] += zval;
+
+    if (trace_buffer_momentum && (mask[i] & groupbit)) {
+      const int owner = buffer_side(x[i][0]);
+      if (owner >= 0) {
+        nominal_force[owner][0] += normal_increment;
+        for (int d = 0; d < 3; ++d)
+          returned_force[owner][d] += f[i][d] - without_deletion[d];
+      }
+    }
 
     if (evflag) {
       v[0] = xval * unwrap[0];
@@ -1846,6 +1972,15 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, const double *shea
     f[i][0] += xval;
     f[i][1] += yval;
     f[i][2] += zval;
+    if (trace_buffer_momentum && (mask[i] & groupbit)) {
+      const int owner = buffer_side(x[i][0]);
+      if (owner >= 0) {
+        double *applied_force = relaxation ? routed_force[owner] : nominal_force[owner];
+        applied_force[0] += f[i][0] - old_x;
+        applied_force[1] += f[i][1] - old_y;
+        applied_force[2] += f[i][2] - old_z;
+      }
+    }
     if (trace_force || trace_relaxation) {
       applied[0] += f[i][0] - old_x;
       applied[1] += f[i][1] - old_y;
@@ -1870,7 +2005,7 @@ void FixObmdMerged::reg_force_perp(int vflag, Region *region, const double *shea
       std::ofstream trace(relaxation ? "OBMD_RelaxationForce.out" : "OBMD_TangentialForce.out",
                           std::ios::app);
       trace.precision(17);
-      trace << update->ntimestep << ' ' << (region == iregion ? 0 : 1);
+      trace << update->ntimestep << ' ' << ((relaxation ? region == iregion : shearForce == shearForce_left) ? 0 : 1);
       if (relaxation) {
         for (int i = 0; i < 3; ++i) trace << ' ' << shearForce[i];
         for (double force : applied) trace << ' ' << force;
@@ -2353,6 +2488,10 @@ void FixObmdMerged::options(int narg, char **arg)
       int n = strlen(arg[iarg + 1]) + 1;
       idregion6 = new char[n];
       strcpy(idregion6, arg[iarg + 1]);
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "shear_regions") == 0) {
+      if (iarg + 1 >= narg) error->all(FLERR, "Missing fix obmd shear_regions argument");
+      use_shear_regions = utils::logical(FLERR, arg[iarg + 1], false, lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg], "buffersize") == 0) {
       buffer_size = utils::numeric(FLERR, arg[iarg + 1], false, lmp);

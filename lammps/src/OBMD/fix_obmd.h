@@ -41,6 +41,8 @@ class FixObmdMerged : public Fix {
 
   int setmask();
   void init();
+  void post_integrate() override;
+  void end_of_step() override;
   void pre_exchange();
   void post_force(int);
   void setup(int);
@@ -48,6 +50,18 @@ class FixObmdMerged : public Fix {
 
  private:
   const bool slit_y = std::getenv("MULTIXSCALE_SLIT_Y") != nullptr;
+
+  const bool trace_buffer_momentum = std::getenv("MULTIXSCALE_TRACE_BUFFER_MOMENTUM") != nullptr;
+  enum LedgerColumn { Storage = 0, Crossing = 4, Insertion = 8, Deletion = 12,
+                      ReturnedImpulse = 16, TotalKick = 19, NominalImpulse = 22, RoutedImpulse = 25, LedgerSize = 28 };
+  double buffer_ledger[2][LedgerSize]{};
+  double returned_force[2][3]{}, nominal_force[2][3]{}, routed_force[2][3]{};
+  double pressure_force[2]{};
+  void tally_obmd_half_kick(double);
+  bool ledger_initialized = false;
+  int buffer_side(double) const;
+  void tally_particle(int, int, int, double);
+  void sample_buffer_momentum();
 
   const bool trace_face_mass = slit_y && std::getenv("MULTIXSCALE_TRACE_FACE_MASS");
   double face_mass_local[4]{};  // Left/right inserted, then left/right deleted.
@@ -57,6 +71,7 @@ class FixObmdMerged : public Fix {
   void tally_roi_crossings();
 
   int ninsert, ntype, nfreq, seed;
+  bool use_shear_regions = false;
   class Region *iregion, *iregion2, *iregion3, *iregion4, *iregion5, *iregion6;
   int globalflag, localflag, maxattempt, rateflag, scaleflag, targetflag;
   int mode, rigidflag, shakeflag, idnext, distflag, orientflag, usherflag, nearflag, chargeflag;

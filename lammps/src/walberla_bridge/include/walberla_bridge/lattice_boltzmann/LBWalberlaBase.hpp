@@ -238,6 +238,7 @@ virtual void set_moment_tensors(
   /** @brief Select flow mode: "shear" or "US". */
   virtual void set_flow_mode(std::string const &mode) = 0;
   // Driving parameters in lattice units; shear is the signed upper-wall speed.
+  virtual void set_x_pressure_traction(double xy_flux_lbu, int64_t md_step) = 0;
   virtual void set_flow_parameters(double amplitude, double frequency, double shear) = 0;
   virtual void apply_x_moving_wall_bc(double uy_xlo, double uy_xhi) = 0;
   

@@ -72,6 +72,11 @@ std::vector<double> compute_md_stress_region(
   double dx, lbm_kbt, lbm_viscosity, lbm_density;
 
   std::string flow_mode;
+  bool schedule_shear_walls = false;
+  bigint shear_start_md = 0, shear_ramp_md = 0;
+  bool x_pressure_traction = false;
+  double x_shear_stress_md = 0.0;
+  bigint traction_start_md = 0, traction_ramp_md = 0;
   double pressure_offset_md = 0.0; // physical pressure minus converted lattice pressure
   double rho_md_ref = 3.0; // MD mass density, not particle number density
   double us_amplitude_md = 0.0, us_frequency_md = 0.0, shear_velocity_md = 0.0;
@@ -116,6 +121,11 @@ std::vector<double> compute_md_stress_region(
   bool relaxation_via_obmd = false;
   std::array<std::array<double, 3>, 2> obmd_relaxation_force{};
   bool tangential_relaxation_active() const { return tangential_relaxation > 0.0 && flow_mode == "shear"; }
+  enum class ShearBudget { Off, Reservoir, ReservoirWithLayer };
+  ShearBudget shear_budget = ShearBudget::Off;
+  double layer_momentum(int side, int component) const;
+  void trace_shear_storage(const char *stage) const;
+  double previous_layer_momentum[2][3]{};
   double tangential_relaxation = 0.0;
   bool paired_face_relaxation = false;
   bool continuum_relaxation = false;

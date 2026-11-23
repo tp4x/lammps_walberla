@@ -86,6 +86,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -356,7 +357,11 @@ protected:
     FloatType ghost{};
   };
   std::vector<std::array<OutletLinkHistory, 5>> m_right_outlet_history;
+  std::optional<double> m_x_pressure_traction;
+  int64_t m_x_traction_step{};
+  std::vector<std::array<double, 5>> m_x_exports;
   uint64_t m_us_step{0}; // counts LBM steps for ultrasound piston phase
+  const bool m_us_onsite_inlet = std::getenv("MULTIXSCALE_US_ONSITE_INLET") != nullptr;
   std::string m_flow_mode{};
   double m_us_amplitude{0.05}, m_us_frequency{1.0 / 24.0}, m_shear_velocity{0.04};
 
@@ -951,6 +956,173 @@ void reset_slit_y_padding() {
   }
 }
 
+// On-site D3Q19 velocity inlet after pull streaming. Only populations
+// whose source lies outside x=0 are unknown. The closure follows the
+// nonequilibrium bounce-back construction of Hecht and Harting (2010).
+void apply_us_onsite_inlet(double ux) {
+  if constexpr (Architecture != lbmpy::Arch::CPU || !std::is_same_v<FloatType, double>) {
+    throw std::runtime_error("The on-site ultrasound inlet requires CPU double precision");
+  } else {
+    if (m_slit_y || !std::isfinite(ux) || std::abs(ux) >= 1.0)
+      throw std::runtime_error("The on-site ultrasound inlet requires periodic transverse planes and |ux| < 1");
+
+    auto const &lattice = get_lattice();
+    double minimum = std::numeric_limits<double>::infinity();
+    for (auto &block : *lattice.get_blocks()) {
+      if (lattice.get_block_corner(block, true)[0] != 0) continue;
+      auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+      auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+      auto const *force = block.template getData<VectorField>(m_last_applied_force_field_id);
+      for (int y = 0; y < int(pdf->ySize()); ++y) {
+        for (int z = 0; z < int(pdf->zSize()); ++z) {
+          double stationary = 0.0, outgoing = 0.0, inplane_jy = 0.0, inplane_jz = 0.0;
+          for (uint_t q = 0; q < Stencil::Size; ++q) {
+            const auto dir = Stencil::dir[q];
+            const int cx = stencil::cx[dir];
+            if (cx > 0) continue;
+            const double population = pdf->get(0, y, z, q);
+            if (cx < 0) {
+              outgoing += population;
+            } else {
+              stationary += population;
+              inplane_jy += stencil::cy[dir] * population;
+              inplane_jz += stencil::cz[dir] * population;
+            }
+          }
+          const double rho = (stationary + 2.0 * outgoing) / (1.0 - ux);
+          for (uint_t q = 0; q < Stencil::Size; ++q) {
+            const auto dir = Stencil::dir[q];
+            if (stencil::cx[dir] != 1) continue;
+            const int cy = stencil::cy[dir], cz = stencil::cz[dir];
+            const double weight = (cy == 0 && cz == 0) ? 1.0 / 3.0 : 1.0 / 6.0;
+            const double incoming = pdf->get(0, y, z, Stencil::invDirIdx(dir))
+                                  + weight * rho * ux
+                                  - 0.5 * (cy * inplane_jy + cz * inplane_jz);
+            pdf->get(0, y, z, q) = incoming;
+            minimum = std::isfinite(incoming) ? std::min(minimum, incoming) : -std::numeric_limits<double>::infinity();
+          }
+          const Cell cell(0, y, z);
+          lbm::accessor::Vector::set(velocity, lbm::accessor::Velocity::get(pdf, force, cell), cell);
+        }
+      }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &minimum, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    if (!(minimum > 0.0))
+      throw std::runtime_error("The on-site ultrasound inlet produced a nonpositive population");
+  }
+}
+
+// Five populations on each x half-range: axial, +y, -y, +z and -z.
+static int x_half_index(int cy, int cz) {
+  if (cy != 0) return cy > 0 ? 1 : 2;
+  if (cz != 0) return cz > 0 ? 3 : 4;
+  return 0;
+}
+
+template<class Visitor>
+void visit_outer_x_nodes(Visitor &&visit) {
+  auto const &lattice = get_lattice();
+  const int nx = lattice.get_grid_dimensions()[0];
+  for (auto &block : *lattice.get_blocks()) {
+    auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+    const int offset = lattice.get_block_corner(block, true)[0];
+    for (int side : {0, 1}) {
+      const int x = (side == 0 ? 0 : nx - 1) - offset;
+      if (x < 0 || x >= int(pdf->xSize())) continue;
+      for (int y = 0; y < int(pdf->ySize()); ++y)
+        for (int z = 0; z < int(pdf->zSize()); ++z)
+          visit(block, pdf, Cell(x, y, z), side);
+    }
+  }
+}
+
+void capture_outer_x_exports() {
+  if constexpr (Architecture == lbmpy::Arch::CPU && std::is_same_v<FloatType, double>) {
+    m_x_exports.clear();
+    visit_outer_x_nodes([&](auto &, auto *pdf, const Cell &c, int side) {
+      auto &out = m_x_exports.emplace_back();
+      const int outward = side == 0 ? -1 : 1;
+      for (uint_t q = 0; q < Stencil::Size; ++q) {
+        const auto dir = Stencil::dir[q];
+        if (stencil::cx[dir] == outward)
+          out[x_half_index(stencil::cy[dir], stencil::cz[dir])] = pdf->get(c.x(),c.y(),c.z(),q);
+      }
+    });
+  } else throw std::runtime_error("Outer pressure/traction requires CPU double precision");
+}
+
+void apply_outer_x_pressure_traction() {
+  if constexpr (Architecture == lbmpy::Arch::CPU && std::is_same_v<FloatType, double>) {
+    std::array<std::array<double, 10>, 2> sums{};
+    std::array<double, 2> minimum{INFINITY, INFINITY}, max_error{};
+    size_t pos = 0;
+    visit_outer_x_nodes([&](auto &block, auto *pdf, const Cell &c, int side) {
+      const int inward = side == 0 ? 1 : -1;
+      const auto &out = m_x_exports.at(pos++);
+      const double exported = std::accumulate(out.begin(), out.end(), 0.0);
+      double known = 0.0;
+      for (uint_t q = 0; q < Stencil::Size; ++q)
+        if (stencil::cx[Stencil::dir[q]] != inward) known += pdf->get(c.x(),c.y(),c.z(),q);
+      // D is the missing mass from the specified pressure rho/3. Mirror-x
+      // continuation fixes the two independent even diagonal pair sums,
+      // shifting their family masses with conditional equilibrium weights.
+      const double mass_delta = (1.0 - known) - exported;
+      double imported = 0.0, iy = 0.0, iz = 0.0, onsite_xy = 0.0;
+      for (uint_t q = 0; q < Stencil::Size; ++q) {
+        const auto dir = Stencil::dir[q];
+        const int cx = stencil::cx[dir], cy = stencil::cy[dir], cz = stencil::cz[dir];
+        auto &f = pdf->get(c.x(),c.y(),c.z(),q);
+        if (cx == inward) {
+          const int j = x_half_index(cy, cz);
+          f = out[j] + (j == 0 ? 1.0/3.0 : 1.0/6.0)*mass_delta
+                     + 0.5*inward*cy*(*m_x_pressure_traction);
+          imported += f;
+          iy += cy*f;
+          iz += cz*f;
+        }
+        minimum[side] = std::isfinite(f) ? std::min(minimum[side],f) : -INFINITY;
+        onsite_xy += cx*cy*f;
+      }
+      const double rho = lbm::accessor::Density::get(pdf, c);
+      const double xy = inward*(iy - (out[1]-out[2]));
+      const double xz = inward*(iz - (out[3]-out[4]));
+      auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+      auto const *force = block.template getData<VectorField>(m_last_applied_force_field_id);
+      const auto u = lbm::accessor::Velocity::get(pdf, force, c);
+      lbm::accessor::Vector::set(velocity, u, c);
+      auto &v = sums[side];
+      v[0] += 1; v[1] += rho; v[2] += u[0]; v[3] += u[1]; v[4] += u[2];
+      v[5] += imported - exported; v[6] += imported + exported;
+      v[7] += xy; v[8] += xz; v[9] += onsite_xy;
+      max_error[side] = std::max({max_error[side], std::abs(rho-1.0),
+                                  std::abs(xy-*m_x_pressure_traction), std::abs(xz)});
+    });
+    MPI_Allreduce(MPI_IN_PLACE, sums[0].data(), 20, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, minimum.data(), 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, max_error.data(), 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (rank == 0) {
+      std::ofstream log("LBM_OuterPressureTraction.out", std::ios::app);
+      if (log.tellp() == 0)
+        log << "# step side nodes target_xy rho p_eos ux uy uz mass_into_domain link_xx link_xy link_xz onsite_xy min_pdf max_constraint_error (lattice units)\n";
+      log.precision(17);
+      for (int side : {0, 1}) {
+        const auto &v = sums[side];
+        log << m_x_traction_step << ' ' << side << ' ' << v[0] << ' ' << *m_x_pressure_traction
+            << ' ' << v[1]/v[0] << ' ' << v[1]/(3*v[0]);
+        for (int k : {2,3,4}) log << ' ' << v[k]/v[0];
+        log << ' ' << v[5];
+        for (int k : {6,7,8,9}) log << ' ' << v[k]/v[0];
+        log << ' ' << minimum[side] << ' ' << max_error[side] << '\n';
+      }
+    }
+    for (int side : {0, 1})
+      if (!(sums[side][0] > 0 && minimum[side] > 0 && max_error[side] < 1e-11))
+        throw std::runtime_error("Outer pressure/traction reconstruction failed (see LBM_OuterPressureTraction.out)");
+  } else throw std::runtime_error("Outer pressure/traction requires CPU double precision");
+}
+
 void integrate_push_scheme() {
 
   auto const &blocks = get_lattice().get_blocks();
@@ -967,6 +1139,7 @@ void integrate_push_scheme() {
   }
 
   integrate_collide(blocks);
+  if (m_x_pressure_traction) capture_outer_x_exports();
   if (m_flow_mode == "US" && m_right_sponge_strength > 0.0) apply_right_sponge();
   m_pdf_streaming_communicator->communicate();
   if (use_right_open_outflow()) prepare_right_extrapolation_outflow();
@@ -992,7 +1165,9 @@ void integrate_push_scheme() {
   // uy = -U_lbu at xmin, +U_lbu at xmax
   // ============================================================
 
-  if (m_flow_mode == "shear") {
+  if (m_flow_mode == "shear" && m_x_pressure_traction) {
+    apply_outer_x_pressure_traction();
+  } else if (m_flow_mode == "shear") {
 
     apply_x_moving_wall_bc(
         -U_lbu,
@@ -1038,19 +1213,13 @@ void integrate_push_scheme() {
         );
 
 
-    // Apply piston velocity at xmin
-    const auto us_grid =
-        get_lattice().get_grid_dimensions();
-
-    for (int iy = m_slit_y ? 1 : 0; iy < us_grid[1] - (m_slit_y ? 1 : 0); ++iy) {
-
-      for (int iz = 0; iz < us_grid[2]; ++iz) {
-
-        set_node_velocity(
-            {0, iy, iz},
-            {ux_us, 0.0, 0.0}
-        );
-      }
+    if (m_us_onsite_inlet) {
+      apply_us_onsite_inlet(ux_us);
+    } else {
+      const auto us_grid = get_lattice().get_grid_dimensions();
+      for (int iy = m_slit_y ? 1 : 0; iy < us_grid[1] - (m_slit_y ? 1 : 0); ++iy)
+        for (int iz = 0; iz < us_grid[2]; ++iz)
+          set_node_velocity({0, iy, iz}, {ux_us, 0.0, 0.0});
     }
 
     ++m_us_step;
@@ -1127,6 +1296,11 @@ protected:
   }
 
 public:
+
+void set_x_pressure_traction(double xy_flux_lbu, int64_t md_step) override {
+  m_x_pressure_traction = xy_flux_lbu;
+  m_x_traction_step = md_step;
+}
 
 void set_flow_parameters(double amplitude, double frequency, double shear) override
 {
