@@ -7,3 +7,18 @@ The 32-rank smoke jobs 5481156–5481161 gate each size's production jobs. The f
 The small, medium and largest boxes are 160×32×32, 240×48×48 and 320×64×64. Input density is 3, temperature 1, DPD conservative coefficient 209.6 and friction 4.5. Input files identify full geometry, time step and units. The medium and large seeds were generated with 10,000 periodic DPD steps. Their original equilibration records are in tests/scaling_eq_current_smoke_20261121/md. The coupled state and transport conservation need independent physical validation. These timings benchmark the implementation and chosen states.
 
 Use python3 analyze.py partial with project Python modules to inspect completed cases; python3 analyze.py plot requires all 42. Output is a log–log simulation-time plot and raw CSV. The ARM handoff is in this campaign folder.
+
+## Completed results
+
+All 42 replacement benchmark jobs and collector 5481266 completed successfully. The CSV records every verified 5,000-step timing, job ID and initial/final particle counts. The plot reports measured loop time on log–log axes.
+
+| Size | Mode | Lowest measured time | MPI ranks | Time at 32 ranks | Time at 2048 ranks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Small | Coupled | 15.474 s | 1024 | 135.790 s | 31.479 s |
+| Small | Uncoupled | 15.002 s | 512 | 110.497 s | 27.075 s |
+| Medium | Coupled | 35.855 s | 1024 | 504.072 s | 65.287 s |
+| Medium | Uncoupled | 26.771 s | 1024 | 415.804 s | 33.928 s |
+| Largest | Coupled | 52.424 s | 2048 | 1327.290 s | 52.424 s |
+| Largest | Uncoupled | 52.976 s | 2048 | 1096.860 s | 52.976 s |
+
+These are single samples per point. Particle exchange changes the total MD count during warmup and timing. Check scaling.csv before attributing changes exclusively to rank count. The temporal evolution of the coupled equilibrium state and its pressure offsets remain validation questions.

@@ -187,7 +187,7 @@ def plot(require_all):
     if rows:
         fields = list(rows[0])
         with (ROOT / "scaling.csv").open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer = csv.DictWriter(stream, lineterminator='\n', fieldnames=fields)
             writer.writeheader()
             writer.writerows(rows)
         fig, ax = plt.subplots(figsize=(8, 5))

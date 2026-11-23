@@ -1,0 +1,382 @@
+{
+  "smoke/small/coupled": {
+    "job_id": "5481156",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/smoke/small/coupled",
+    "dependency": null,
+    "verification_job_id": "5481216"
+  },
+  "smoke/small/nocoup": {
+    "job_id": "5481157",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/smoke/small/nocoup",
+    "dependency": null,
+    "verification_job_id": "5481217"
+  },
+  "smoke/medium/coupled": {
+    "job_id": "5481158",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/smoke/medium/coupled",
+    "dependency": null,
+    "verification_job_id": "5481218"
+  },
+  "smoke/medium/nocoup": {
+    "job_id": "5481159",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/smoke/medium/nocoup",
+    "dependency": null,
+    "verification_job_id": "5481219"
+  },
+  "smoke/largest/coupled": {
+    "job_id": "5481160",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/smoke/largest/coupled",
+    "dependency": null,
+    "verification_job_id": "5481250"
+  },
+  "smoke/largest/nocoup": {
+    "job_id": "5481161",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/smoke/largest/nocoup",
+    "dependency": null,
+    "verification_job_id": "5481251"
+  },
+  "run/small/coupled/32": {
+    "job_id": "5481222",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks0032",
+    "dependency": "afterok:5481216:5481217",
+    "previous_job_ids": [
+      "5481162"
+    ]
+  },
+  "run/small/coupled/64": {
+    "job_id": "5481223",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks0064",
+    "dependency": "afterok:5481216:5481217,afterany:5481222",
+    "previous_job_ids": [
+      "5481163"
+    ]
+  },
+  "run/small/coupled/128": {
+    "job_id": "5481224",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks0128",
+    "dependency": "afterok:5481216:5481217,afterany:5481223",
+    "previous_job_ids": [
+      "5481164"
+    ]
+  },
+  "run/small/coupled/256": {
+    "job_id": "5481225",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks0256",
+    "dependency": "afterok:5481216:5481217,afterany:5481224",
+    "previous_job_ids": [
+      "5481165"
+    ]
+  },
+  "run/small/coupled/512": {
+    "job_id": "5481226",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks0512",
+    "dependency": "afterok:5481216:5481217,afterany:5481225",
+    "previous_job_ids": [
+      "5481166"
+    ]
+  },
+  "run/small/coupled/1024": {
+    "job_id": "5481227",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks1024",
+    "dependency": "afterok:5481216:5481217,afterany:5481226",
+    "previous_job_ids": [
+      "5481167"
+    ]
+  },
+  "run/small/coupled/2048": {
+    "job_id": "5481228",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/coupled/ranks2048",
+    "dependency": "afterok:5481216:5481217,afterany:5481227",
+    "previous_job_ids": [
+      "5481168"
+    ]
+  },
+  "run/small/nocoup/32": {
+    "job_id": "5481229",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks0032",
+    "dependency": "afterok:5481216:5481217",
+    "previous_job_ids": [
+      "5481169"
+    ]
+  },
+  "run/small/nocoup/64": {
+    "job_id": "5481230",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks0064",
+    "dependency": "afterok:5481216:5481217,afterany:5481229",
+    "previous_job_ids": [
+      "5481170"
+    ]
+  },
+  "run/small/nocoup/128": {
+    "job_id": "5481231",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks0128",
+    "dependency": "afterok:5481216:5481217,afterany:5481230",
+    "previous_job_ids": [
+      "5481171"
+    ]
+  },
+  "run/small/nocoup/256": {
+    "job_id": "5481232",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks0256",
+    "dependency": "afterok:5481216:5481217,afterany:5481231",
+    "previous_job_ids": [
+      "5481172"
+    ]
+  },
+  "run/small/nocoup/512": {
+    "job_id": "5481233",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks0512",
+    "dependency": "afterok:5481216:5481217,afterany:5481232",
+    "previous_job_ids": [
+      "5481173"
+    ]
+  },
+  "run/small/nocoup/1024": {
+    "job_id": "5481234",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks1024",
+    "dependency": "afterok:5481216:5481217,afterany:5481233",
+    "previous_job_ids": [
+      "5481174"
+    ]
+  },
+  "run/small/nocoup/2048": {
+    "job_id": "5481235",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/small/nocoup/ranks2048",
+    "dependency": "afterok:5481216:5481217,afterany:5481234",
+    "previous_job_ids": [
+      "5481175"
+    ]
+  },
+  "run/medium/coupled/32": {
+    "job_id": "5481236",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks0032",
+    "dependency": "afterok:5481218:5481219",
+    "previous_job_ids": [
+      "5481176"
+    ]
+  },
+  "run/medium/coupled/64": {
+    "job_id": "5481237",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks0064",
+    "dependency": "afterok:5481218:5481219,afterany:5481236",
+    "previous_job_ids": [
+      "5481177"
+    ]
+  },
+  "run/medium/coupled/128": {
+    "job_id": "5481238",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks0128",
+    "dependency": "afterok:5481218:5481219,afterany:5481237",
+    "previous_job_ids": [
+      "5481178"
+    ]
+  },
+  "run/medium/coupled/256": {
+    "job_id": "5481239",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks0256",
+    "dependency": "afterok:5481218:5481219,afterany:5481238",
+    "previous_job_ids": [
+      "5481179"
+    ]
+  },
+  "run/medium/coupled/512": {
+    "job_id": "5481240",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks0512",
+    "dependency": "afterok:5481218:5481219,afterany:5481239",
+    "previous_job_ids": [
+      "5481180"
+    ]
+  },
+  "run/medium/coupled/1024": {
+    "job_id": "5481241",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks1024",
+    "dependency": "afterok:5481218:5481219,afterany:5481240",
+    "previous_job_ids": [
+      "5481181"
+    ]
+  },
+  "run/medium/coupled/2048": {
+    "job_id": "5481242",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/coupled/ranks2048",
+    "dependency": "afterok:5481218:5481219,afterany:5481241",
+    "previous_job_ids": [
+      "5481182"
+    ]
+  },
+  "run/medium/nocoup/32": {
+    "job_id": "5481243",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks0032",
+    "dependency": "afterok:5481218:5481219",
+    "previous_job_ids": [
+      "5481183"
+    ]
+  },
+  "run/medium/nocoup/64": {
+    "job_id": "5481244",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks0064",
+    "dependency": "afterok:5481218:5481219,afterany:5481243",
+    "previous_job_ids": [
+      "5481184"
+    ]
+  },
+  "run/medium/nocoup/128": {
+    "job_id": "5481245",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks0128",
+    "dependency": "afterok:5481218:5481219,afterany:5481244",
+    "previous_job_ids": [
+      "5481185"
+    ]
+  },
+  "run/medium/nocoup/256": {
+    "job_id": "5481246",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks0256",
+    "dependency": "afterok:5481218:5481219,afterany:5481245",
+    "previous_job_ids": [
+      "5481186"
+    ]
+  },
+  "run/medium/nocoup/512": {
+    "job_id": "5481247",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks0512",
+    "dependency": "afterok:5481218:5481219,afterany:5481246",
+    "previous_job_ids": [
+      "5481187"
+    ]
+  },
+  "run/medium/nocoup/1024": {
+    "job_id": "5481248",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks1024",
+    "dependency": "afterok:5481218:5481219,afterany:5481247",
+    "previous_job_ids": [
+      "5481188"
+    ]
+  },
+  "run/medium/nocoup/2048": {
+    "job_id": "5481249",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/medium/nocoup/ranks2048",
+    "dependency": "afterok:5481218:5481219,afterany:5481248",
+    "previous_job_ids": [
+      "5481189"
+    ]
+  },
+  "run/largest/coupled/32": {
+    "job_id": "5481252",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks0032",
+    "dependency": "afterok:5481250:5481251",
+    "previous_job_ids": [
+      "5481190"
+    ]
+  },
+  "run/largest/coupled/64": {
+    "job_id": "5481253",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks0064",
+    "dependency": "afterok:5481250:5481251,afterany:5481252",
+    "previous_job_ids": [
+      "5481191"
+    ]
+  },
+  "run/largest/coupled/128": {
+    "job_id": "5481254",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks0128",
+    "dependency": "afterok:5481250:5481251,afterany:5481253",
+    "previous_job_ids": [
+      "5481192"
+    ]
+  },
+  "run/largest/coupled/256": {
+    "job_id": "5481255",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks0256",
+    "dependency": "afterok:5481250:5481251,afterany:5481254",
+    "previous_job_ids": [
+      "5481193"
+    ]
+  },
+  "run/largest/coupled/512": {
+    "job_id": "5481256",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks0512",
+    "dependency": "afterok:5481250:5481251,afterany:5481255",
+    "previous_job_ids": [
+      "5481194"
+    ]
+  },
+  "run/largest/coupled/1024": {
+    "job_id": "5481257",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks1024",
+    "dependency": "afterok:5481250:5481251,afterany:5481256",
+    "previous_job_ids": [
+      "5481195"
+    ]
+  },
+  "run/largest/coupled/2048": {
+    "job_id": "5481258",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/coupled/ranks2048",
+    "dependency": "afterok:5481250:5481251,afterany:5481257",
+    "previous_job_ids": [
+      "5481196"
+    ]
+  },
+  "run/largest/nocoup/32": {
+    "job_id": "5481259",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks0032",
+    "dependency": "afterok:5481250:5481251",
+    "previous_job_ids": [
+      "5481197"
+    ]
+  },
+  "run/largest/nocoup/64": {
+    "job_id": "5481260",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks0064",
+    "dependency": "afterok:5481250:5481251,afterany:5481259",
+    "previous_job_ids": [
+      "5481198"
+    ]
+  },
+  "run/largest/nocoup/128": {
+    "job_id": "5481261",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks0128",
+    "dependency": "afterok:5481250:5481251,afterany:5481260",
+    "previous_job_ids": [
+      "5481199"
+    ]
+  },
+  "run/largest/nocoup/256": {
+    "job_id": "5481262",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks0256",
+    "dependency": "afterok:5481250:5481251,afterany:5481261",
+    "previous_job_ids": [
+      "5481200"
+    ]
+  },
+  "run/largest/nocoup/512": {
+    "job_id": "5481263",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks0512",
+    "dependency": "afterok:5481250:5481251,afterany:5481262",
+    "previous_job_ids": [
+      "5481201"
+    ]
+  },
+  "run/largest/nocoup/1024": {
+    "job_id": "5481264",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks1024",
+    "dependency": "afterok:5481250:5481251,afterany:5481263",
+    "previous_job_ids": [
+      "5481202"
+    ]
+  },
+  "run/largest/nocoup/2048": {
+    "job_id": "5481265",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123/runs/largest/nocoup/ranks2048",
+    "dependency": "afterok:5481250:5481251,afterany:5481264",
+    "previous_job_ids": [
+      "5481203"
+    ]
+  },
+  "plot": {
+    "job_id": "5481266",
+    "directory": "/home/it4i-tpotisk/test_coupling/scaling_mar2026/scaling/strong_scaling_eq_rerun_20261123",
+    "dependency": "afterany:5481222:5481223:5481224:5481225:5481226:5481227:5481228:5481229:5481230:5481231:5481232:5481233:5481234:5481235:5481236:5481237:5481238:5481239:5481240:5481241:5481242:5481243:5481244:5481245:5481246:5481247:5481248:5481249:5481252:5481253:5481254:5481255:5481256:5481257:5481258:5481259:5481260:5481261:5481262:5481263:5481264:5481265",
+    "previous_job_ids": [
+      "5481204"
+    ]
+  }
+}
