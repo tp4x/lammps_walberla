@@ -1,0 +1,44 @@
+--- a/lammps/src/OBMD/fix_obmd.h
++++ b/lammps/src/OBMD/fix_obmd.h
+@@ -40,6 +40,7 @@
+   ~FixObmdMerged();
+ 
+   int setmask();
++  void post_run() override;
+   void init();
+   void post_integrate() override;
+   void end_of_step() override;
+--- a/lammps/src/OBMD/fix_obmd.cpp
++++ b/lammps/src/OBMD/fix_obmd.cpp
+@@ -312,11 +312,20 @@
+   int mask = 0;
+   mask |= PRE_EXCHANGE;
+   mask |= POST_FORCE;
++  mask |= POST_RUN;
+   if (trace_buffer_momentum) mask |= POST_INTEGRATE | END_OF_STEP;
+   return mask;
+ }
+ 
+ /* ---------------------------------------------------------------------- */
++
++void FixObmdMerged::post_run()
++{
++  if (!coupled && !CouplingProfile::write_report(world, comm->me))
++    error->one(FLERR, "Could not write standalone OBMD profile");
++}
++
++/* ---------------------------------------------------------------------- */
+ 
+ void FixObmdMerged::init()
+ {
+--- a/lammps/src/MDLBM/coupling_profile.h
++++ b/lammps/src/MDLBM/coupling_profile.h
+@@ -121,7 +121,7 @@
+ {
+   const auto &config = settings();
+   const auto &record = totals();
+-  if (!config.enabled || (!record.calls[MDLBM_POST_FORCE] && !record.calls[MDLBM_END_OF_STEP]))
++  if (!config.enabled || (!record.calls[MDLBM_POST_FORCE] && !record.calls[MDLBM_END_OF_STEP] && !record.calls[OBMD_PRE_EXCHANGE]))
+     return true;
+ 
+   std::array<double, PHASE_COUNT> sum{}, minimum{}, maximum{};

@@ -1,0 +1,41 @@
+# Pure DPD equilibrium with OBMD traction and open x ends.
+units lj
+boundary f p p
+atom_style atomic
+comm_modify vel yes
+newton on
+processors * 1 1
+
+region left_buffer block 25 30 0 10 0 10 units box
+region right_buffer block 130 135 0 10 0 10 units box
+region no_shear block 0 0 0 0 0 0 units box
+region roi block 30 130 0 10 0 10 units box
+
+pair_style dpd 0.1 1.0 12348
+read_data solvent.data
+pair_coeff * * 56.4 9.0 1.0
+neighbor 0.4 bin
+neigh_modify delay 0 every 1
+timestep 0.007362930506239301
+fix integrate all nve
+fix reservoir all obmd 1 1 112233 0 0 0.55 0.008414777721416343 ${nbuf} &
+    region1 left_buffer region2 right_buffer region3 no_shear region4 no_shear &
+    region5 left_buffer region6 right_buffer buffersize 5.0 gfac 0.25 &
+    stepparallel 0 stepperp 1 maxattempt 1 &
+    usher 1 91.1424 1.0 0.02 10000 1.5 1.0 40 charged 0 &
+    coupling 0 pressure_ref 90.35768100990099
+
+compute peratom all stress/atom NULL
+compute roi_stress all reduce/region roi sum c_peratom[1] c_peratom[2] c_peratom[3]
+variable roi_pressure equal -(c_roi_stress[1]+c_roi_stress[2]+c_roi_stress[3])/30000.0
+group roi_atoms dynamic all region roi every 1
+compute roi_temp roi_atoms temp/profile 1 1 1 x 20
+compute_modify roi_temp dynamic/dof yes
+variable roi_atoms equal count(roi_atoms)
+compute slabs all chunk/atom bin/1d x lower 1.0 units box
+fix profile all ave/chunk 20 5 100 slabs density/number vx vy vz file axial_profile.out
+thermo 100
+thermo_style custom step time atoms v_roi_atoms c_roi_temp v_roi_pressure
+thermo_modify flush yes
+run ${warmup}
+run ${timed} pre no

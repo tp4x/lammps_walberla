@@ -1,0 +1,28 @@
+Reproduce the Deucalion single-rank DPD+OBMD hardware-counter benchmark
+on one Karolina CPU core.
+
+Use scaling_mar2026/tests/obmd_slowdown_diagnosis_20261123/pmu.sbatch
+as the template. Transfer the exact in.obmd and the file that solvent.data
+points to from Deucalion. Verify their SHA-256 hashes on both systems.
+Use the same LAMMPS source revision and a native x86 Release build with
+MPI, DPD-BASIC and OBMD enabled and waLBerla disabled. Match the Deucalion
+GCC 13.2 and Open MPI 4.1.6 toolchain where available and record differences.
+
+Submit to Slurm with --nodes=1 --ntasks=1 --cpus-per-task=1 and bind the
+rank to one physical core. Set OMP_NUM_THREADS=1, FLOW_MODE=EQ and
+MULTIXSCALE_PROFILE=0. Run from a directory containing solvent.data.
+Put the following command inside the MPI launcher to measure LAMMPS:
+
+    perf stat -e task-clock,cycles,instructions -x , -o counters.csv -- \
+      /path/to/lmp_mpi -in /path/to/in.obmd \
+      -var warmup 25 -var timed 100 -var nbuf 1100 -log log.lammps
+
+Run three repeats in separate directories. Save counters.csv, log.lammps,
+job IDs, lscpu, and the compiler, MPI and build settings. If hardware
+counters are unavailable, save the error.
+
+Report retired instructions, CPU cycles, IPC, and LAMMPS timed-loop seconds
+for each repeat. Compute IPC as retired instructions divided by CPU cycles.
+Compare whole-process IPC with 0.611 on Deucalion Fujitsu A64FX and 1.405 on
+Deucalion AMD EPYC 7742. Use the second LAMMPS Loop time to calculate the
+runtime ratio for the 100 measured steps.
