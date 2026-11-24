@@ -71,3 +71,10 @@ validation and scaling. This file records current simulation and deliverable wor
   uses the source-only decks in tests/production. The launcher generates
   starting states and records executable and run provenance. Script staging was checked with a mock MPI launcher. Compute-node
   execution of the portable launcher remains to be verified.
+
+## Single-core OBMD benchmark
+
+- Karolina reproduction scripts are in tests/obmd_slowdown_diagnosis_20261123/.
+  GCC 13.2.0 and Open MPI 4.1.6 modules are available. The original Deucalion
+  inputs, hashes, source revision, and 100-step loop times are still needed.
+  The separate Arm scaling CSV does not contain these data. No jobs submitted.
