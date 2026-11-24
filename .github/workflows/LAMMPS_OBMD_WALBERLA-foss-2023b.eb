@@ -71,6 +71,7 @@ if ARCH == 'x86_64':
 # configopts  = "-DKokkos_ENABLE_SERIAL=yes "
 
 parallel = 8
+runtest = False
 
 
 
@@ -96,6 +97,7 @@ general_packages = [
 configopts = (
     '-DLAMMPS_BUILD_WITH_WALBERLA=ON '
     '-DBUILD_MPI=ON '
+    '-DENABLE_TESTING=OFF '
     '-DBUILD_SHARED_LIBS=ON '
     '-DCMAKE_CXX_STANDARD=20 '
     '-DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF  '

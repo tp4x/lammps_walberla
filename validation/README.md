@@ -4,7 +4,7 @@ Run from the repository root with Python 3, PyYAML, Open MPI, and a LAMMPS
 executable built with DPD-BASIC, MOLECULE, OBMD, MDLBM and waLBerla.
 
 ```sh
-python3 validation/equilibrium.py --lammps build-ci/lmp --work-dir /tmp/coupled-equilibrium
+python3 validation/equilibrium.py --lammps /path/to/lmp --work-dir /tmp/coupled-equilibrium
 ```
 
 The script copies the canonical input generators into a new work directory and
@@ -16,6 +16,7 @@ tolerance allows startup and statistical variation in this short regression run.
 A local x86 run with the archived equilibrium scaling executable measured
 1.000905 on the left and 1.018906 on the right, using 11 profiles per side.
 
-GitHub Actions builds the coupled executable on Ubuntu 24.04 x86-64 and Arm64
-with the unit-test targets disabled. The enabling commit triggers both jobs on
+GitHub Actions uses the EESSI action and the repository EasyBuild recipe to
+install coupled LAMMPS on Ubuntu 24.04 x86-64 and Arm64. The build disables the
+LAMMPS unit tests, and CI runs this density check after installation. The enabling commit triggers both jobs on
 push. Later runs can be started with the workflow's manual dispatch.

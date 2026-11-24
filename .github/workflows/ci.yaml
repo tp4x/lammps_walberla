@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-and-validate:
     # Run this push once. Subsequent pushes can use workflow_dispatch.
-    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Run coupled equilibrium validation on x86 and arm'
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Run EESSI coupled equilibrium validation on x86 and arm'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,27 +19,29 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
-      - name: Install build and validation dependencies
+      - uses: eessi/github-action-eessi@v3
+        with:
+          eessi_stack_version: '2023.06'
+          init_direnv: 'false'
+      - name: Install coupled LAMMPS with EasyBuild and validate
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-13 g++-13 ninja-build libopenmpi-dev openmpi-bin \
-            libboost-mpi-dev libboost-serialization-dev libboost-filesystem-dev \
-            libboost-system-dev libboost-test-dev python3-yaml
-      - name: Configure LAMMPS and waLBerla
-        run: |
-          cmake -S lammps/cmake -B build-ci -G Ninja \
-            -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
-            -DBUILD_MPI=ON -DBUILD_SHARED_LIBS=ON \
-            -DPKG_DPD-BASIC=ON -DPKG_MOLECULE=ON -DPKG_OBMD=ON -DPKG_MDLBM=ON \
-            -DLAMMPS_BUILD_WITH_WALBERLA=ON -DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF \
-            -DENABLE_TESTING=OFF -DWALBERLA_BUILD_TESTS=OFF -DESPRESSO_BUILD_TESTS=OFF
-      - name: Build coupled executable
-        run: cmake --build build-ci --target lmp --parallel 2
-      - name: Validate coupled equilibrium density
-        run: |
-          /usr/bin/python3 validation/equilibrium.py --lammps build-ci/lmp \
+          export EESSI_USER_INSTALL="$RUNNER_TEMP/eessi-user"
+          mkdir -p "$EESSI_USER_INSTALL" "$RUNNER_TEMP/eb-sources"
+          module load EESSI-extend/2023.06-easybuild
+          git archive --format=tar.gz --prefix=source/ \
+            --output="$RUNNER_TEMP/eb-sources/${GITHUB_SHA}.tar.gz" HEAD
+          eb .github/workflows/LAMMPS_OBMD_WALBERLA-foss-2023b.eb \
+            --software-commit "$GITHUB_SHA" --sourcepath "$RUNNER_TEMP/eb-sources" \
+            --parallel=2 --skip-sanity-check
+          module load "LAMMPS/${GITHUB_SHA}-foss-2023b-LAMMPS-WALBERLA"
+          module load PyYAML/6.0.1-GCCcore-13.2.0
+          python3 validation/equilibrium.py --lammps "$EBROOTLAMMPS/bin/lmp" \
             --work-dir "$RUNNER_TEMP/coupled-equilibrium"
+      - name: Collect EasyBuild logs on failure
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/eb-dump"
+          cp -r /tmp/eb-* "$RUNNER_TEMP/eb-dump/" || true
       - name: Upload validation logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -48,3 +50,4 @@ jobs:
           path: |
             ${{ runner.temp }}/coupled-equilibrium/run.log
             ${{ runner.temp }}/coupled-equilibrium/LBM_X_Profile.out
+            ${{ runner.temp }}/eb-dump/
