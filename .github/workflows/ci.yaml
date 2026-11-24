@@ -1,47 +1,50 @@
-name: Compile LAMMPS
+name: Coupled equilibrium validation
 
 on:
-  #push:
+  push:
+    branches: [main]
   workflow_dispatch:
-    #paths:
-    #  - '.github/**'
-    #  - 'lammps/**'
+
+permissions:
+  contents: read
+
 jobs:
-  build:
+  build-and-validate:
+    # Run this push once. Subsequent pushes can use workflow_dispatch.
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Run coupled equilibrium validation on x86 and arm'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-    - uses: actions/checkout@v4
-    - uses: eessi/github-action-eessi@v3
-    - name: set up EasyBuild
-      run: |
-        pwd
-        module load EESSI-extend/2023.06-easybuild
-        eb --show-config
-        echo "Get EasyConfig"
-        # Can change the LAMMPS commit which will be build by updating LAMMPS_COMMIT_BUILD https://github.com/laraPPr/lammps/settings/variables/actions
-        mkdir -p "$RUNNER_TEMP/eb-sources"
-        git archive --format=tar.gz --prefix="source/" --output="$RUNNER_TEMP/eb-sources/${GITHUB_SHA}.tar.gz" HEAD
-        echo "Available CPUs: $(nproc)"
-        eb .github/workflows/LAMMPS_OBMD_WALBERLA-foss-2023b.eb --software-commit ${GITHUB_SHA} --sourcepath "$RUNNER_TEMP/eb-sources" --parallel="$(nproc)"
-        module avail LAMMPS
-        module load LAMMPS/${GITHUB_SHA}-foss-2023b-LAMMPS-WALBERLA
-        echo $EBROOTLAMMPS
-        ls $EBROOTLAMMPS
-        # python3 examples/OBMD_DPD/input.py
-        # mpirun --oversubscribe -np 4 lmp -in in.simulation
-    - name: Copy /tmp/eb-* to runner temp
-      if: failure()
-      run: |
-        mkdir -p $RUNNER_TEMP/eb-dump
-        cp -r /tmp/eb-* $RUNNER_TEMP/eb-dump || echo "No matching dirs"
-    - name: Upload temp files on failure
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: temp-files-${{ matrix.os }}
-        path: ${{ runner.temp }}/eb-dump
+      - uses: actions/checkout@v4
+      - name: Install build and validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-13 g++-13 ninja-build libopenmpi-dev openmpi-bin \
+            libboost-mpi-dev libboost-serialization-dev libboost-filesystem-dev \
+            libboost-system-dev libboost-test-dev python3-yaml
+      - name: Configure LAMMPS and waLBerla
+        run: |
+          cmake -S lammps/cmake -B build-ci -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+            -DBUILD_MPI=ON -DBUILD_SHARED_LIBS=ON \
+            -DPKG_DPD-BASIC=ON -DPKG_MOLECULE=ON -DPKG_OBMD=ON -DPKG_MDLBM=ON \
+            -DLAMMPS_BUILD_WITH_WALBERLA=ON -DESPRESSO_BUILD_WITH_WALBERLA_AVX=OFF \
+            -DENABLE_TESTING=OFF -DWALBERLA_BUILD_TESTS=OFF -DESPRESSO_BUILD_TESTS=OFF
+      - name: Build coupled executable
+        run: cmake --build build-ci --target lmp --parallel 2
+      - name: Validate coupled equilibrium density
+        run: |
+          /usr/bin/python3 validation/equilibrium.py --lammps build-ci/lmp \
+            --work-dir "$RUNNER_TEMP/coupled-equilibrium"
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coupled-equilibrium-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/coupled-equilibrium/run.log
+            ${{ runner.temp }}/coupled-equilibrium/LBM_X_Profile.out
