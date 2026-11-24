@@ -22,3 +22,13 @@ All 42 replacement benchmark jobs and collector 5481266 completed successfully. 
 | Largest | Uncoupled | 52.976 s | 2048 | 1096.860 s | 52.976 s |
 
 These are single samples per point. Particle exchange changes the total MD count during warmup and timing. Check scaling.csv before attributing changes exclusively to rank count. The temporal evolution of the coupled equilibrium state and its pressure offsets remain validation questions.
+
+## Karolina and Deucalion comparison
+
+Run `python3 replot.py` with Matplotlib loaded to regenerate `scaling.pdf` and `scaling.png` directly from the archived timing CSVs. The figure uses one framed log–log panel per box size, with shared axes and no grid. Panel titles give box dimensions in `u_l`. Color identifies the platform, and line style and marker shape identify coupling mode.
+
+The figure includes 42 Karolina timings and 39 Deucalion ARM timings. The Deucalion CSV uses regenerated seeds and has no measurements for the 320 × 64 × 64 box at 32 and 64 coupled ranks or 32 uncoupled ranks. The plot shows the available measurements.
+
+The geometric mean of the Deucalion-to-Karolina runtime ratios is 3.095 across 39 cases matched by box size, coupling mode and rank count. The fit weights each matched case equally on the log scale. Individual ratios span 1.819 to 3.951.
+
+Both timing series measure the full LAMMPS run loop with the waLBerla LBM solver active. The coupled fix `wlblmp` exchanges interface fluxes. The uncoupled reference `wlblmp/nocoup` still advances waLBerla with `lb->integrate()` and disables MD–LBM flux exchange.
