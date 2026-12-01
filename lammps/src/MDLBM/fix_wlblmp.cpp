@@ -389,6 +389,7 @@ mdR_hi = pos_to_cell_hi(Vector3d{
   }
 
   lb->set_flow_mode(flow_mode);
+  configure_virtual_core_isolation();
   const double lb_time = nevery * update->dt;
   const double amplitude_lbu = flow_mode == "US" ? (us_configured ? us_amplitude_md * lb_time / dx : 0.05) : 0.0;
   const double frequency_lbu = flow_mode == "US" ? (us_configured ? us_frequency_md * lb_time : 1.0 / 24.0) : 0.0;
@@ -610,6 +611,54 @@ void FixWLBLMP::integrate_lb()
     lb->set_flow_parameters(0.0, 0.0, target * fraction);
   }
   lb->integrate();
+}
+
+void FixWLBLMP::configure_virtual_core_isolation()
+{
+  auto enabled = [this](const char *name) {
+    const char *value = std::getenv(name);
+    if (!value || strcmp(value, "0") == 0) return false;
+    if (strcmp(value, "1") == 0) return true;
+    error->all(FLERR, "{} must be 0 or 1", name);
+    return false;
+  };
+  isolate_virtual_core = enabled("MULTIXSCALE_ISOLATE_VIRTUAL_CORE");
+  const bool trace = enabled("MULTIXSCALE_TRACE_VIRTUAL_CORE");
+  if (!isolate_virtual_core) return;
+
+  if (gpu_backend || (flow_mode != "EQ" && flow_mode != "US") ||
+      domain->xperiodic || !domain->yperiodic || !domain->zperiodic ||
+      domain->triclinic || std::getenv("MULTIXSCALE_SLIT_Y") ||
+      std::getenv("MULTIXSCALE_ACOUSTIC_C_MD_LBU") ||
+      !std::getenv("MULTIXSCALE_POST_STREAM") ||
+      !std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") ||
+      !std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX"))
+    error->all(FLERR, "Virtual core isolation requires CPU EQ/US with periodic transverse axes, "
+                      "post-stream second-order faces and shared normal flux");
+  if (intL_hi[0] - intL_lo[0] != 1 || intR_hi[0] - intR_lo[0] != 1)
+    error->all(FLERR, "Virtual core isolation requires one lattice reconstruction plane per side");
+  for (int axis : {1, 2})
+    if (intL_lo[axis] != 0 || intR_lo[axis] != 0 ||
+        intL_hi[axis] != params.grid_dimensions[axis] ||
+        intR_hi[axis] != params.grid_dimensions[axis])
+      error->all(FLERR, "Virtual core isolation requires complete transverse faces");
+
+  using CpuLB = walberla::LBWalberlaImpl<double, lbmpy::Arch::CPU>;
+  auto model = std::dynamic_pointer_cast<CpuLB>(lb);
+  if (!model) error->all(FLERR, "Virtual core isolation requires the double-precision CPU bridge");
+  model->configure_virtual_core_isolation(intL_hi[0], intR_lo[0], trace);
+  if (comm->me == 0)
+    utils::logmesg(lmp, "WLBLMP virtual core isolation active: core cuts {}, {}; "
+                   "normal stress sampled at reservoir cuts {}, {} (x lattice indices)\n",
+                   intL_hi[0], intR_lo[0], intL_lo[0], intR_hi[0]);
+}
+
+bool FixWLBLMP::velocity_relaxation_active() const
+{
+  return velocity_relaxation > 0.0 &&
+      (flow_mode == "US" || (flow_mode == "shear" && shear_normal_relaxation) ||
+       (flow_mode == "EQ" && paired_face_relaxation &&
+        std::getenv("MULTIXSCALE_EQ_PAIRED_RELAXATION")));
 }
 
 void FixWLBLMP::end_of_step()
@@ -1013,6 +1062,13 @@ void FixWLBLMP::post_force(int vflag)
   const bool impose_streamed_flux = std::getenv("MULTIXSCALE_IMPOSE_SHEAR_FLUX");
   const bool impose_normal_flux = std::getenv("MULTIXSCALE_IMPOSE_NORMAL_FLUX");
   const bool trace_normal_flux = std::getenv("MULTIXSCALE_TRACE_NORMAL_FLUX") || impose_normal_flux;
+  // With an isolated core, both half ranges of the target must be physical.
+  // The reservoir cut already sampled below supplies the normal stress.
+  const bool normal_at_dpd_face = !isolate_virtual_core &&
+      std::getenv("MULTIXSCALE_NORMAL_FLUX_AT_DPD_FACE");
+  if (normal_at_dpd_face && (!impose_normal_flux ||
+      !std::getenv("MULTIXSCALE_SECOND_ORDER_FACE") || std::getenv("MULTIXSCALE_SLIT_Y")))
+    error->all(FLERR, "DPD-face sampling requires shared normal flux and a periodic second-order face");
   const bool trace_face_mass = std::getenv("MULTIXSCALE_TRACE_FACE_MASS");
   const bool close_face_mass = std::getenv("MULTIXSCALE_CONSERVE_FACE_MASS");
   if (close_face_mass && ((flow_mode != "EQ" && flow_mode != "US") ||
@@ -1109,8 +1165,16 @@ void FixWLBLMP::post_force(int vflag)
       communicate_lb_ghosts();
       const bool average_link_flux = impose_streamed_flux &&
                                      std::getenv("MULTIXSCALE_AVERAGE_LINK_SHEAR");
-      interface_flux_planes(average_link_flux || impose_normal_flux ? &left : nullptr,
-                            average_link_flux || impose_normal_flux ? &right : nullptr,
+      auto left_target_sample = left;
+      auto right_target_sample = right;
+      if (normal_at_dpd_face) {
+        left_target_sample[2] = lb->streamed_momentum_flux(intL_hi[0])[2];
+        right_target_sample[2] = lb->streamed_momentum_flux(intR_lo[0])[2];
+      }
+      // Select the DPD-edge measurement for the shared target. Apply the
+      // target using the actual streaming flux at the reservoir actuator.
+      interface_flux_planes(average_link_flux || impose_normal_flux ? &left_target_sample : nullptr,
+                            average_link_flux || impose_normal_flux ? &right_target_sample : nullptr,
                             impose_normal_flux);
       if (trace_streamed_flux || use_streamed_flux || impose_streamed_flux || trace_normal_flux) {
         const double stress_to_md = rho_md_ref / lbm_density *

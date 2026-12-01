@@ -360,6 +360,9 @@ protected:
   std::optional<double> m_x_pressure_traction;
   int64_t m_x_traction_step{};
   std::vector<std::array<double, 5>> m_x_exports;
+  std::optional<std::array<int, 2>> m_isolated_core_cuts;
+  bool m_trace_virtual_core = false;
+  uint64_t m_isolation_update = 0;
   uint64_t m_us_step{0}; // counts LBM steps for ultrasound piston phase
   const bool m_us_onsite_inlet = std::getenv("MULTIXSCALE_US_ONSITE_INLET") != nullptr;
   std::string m_flow_mode{};
@@ -1146,6 +1149,7 @@ void integrate_push_scheme() {
   if (m_slit_y) prepare_slit_y_bounce_back();
 
   integrate_stream(blocks);
+  if (m_isolated_core_cuts) isolate_virtual_core_arrivals();
   if (exterior_ledger) {
     std::array<double, 2> left{}, right{};
     streamed_momentum_flux(1, &left);
@@ -1327,6 +1331,80 @@ void set_flow_mode(std::string const &mode) override
 
   m_flow_mode = mode;
 }
+
+public:
+  void configure_virtual_core_isolation(int west_cut, int east_cut, bool trace) {
+    const int nx = get_lattice().get_grid_dimensions()[0];
+    if constexpr (Architecture != lbmpy::Arch::CPU || !std::is_same_v<FloatType, double>)
+      throw std::invalid_argument("Virtual core isolation requires CPU double precision");
+    if (m_slit_y || has_lees_edwards_bc() || west_cut <= 1 || east_cut >= nx - 1 ||
+        east_cut - west_cut < 2 || !std::isfinite(m_density) || m_density <= 0.0)
+      throw std::invalid_argument("Invalid virtual core cuts, reference density or transverse geometry");
+    m_isolated_core_cuts = std::array<int, 2>{west_cut, east_cut};
+    m_trace_virtual_core = trace;
+  }
+
+private:
+  void isolate_virtual_core_arrivals() {
+    if constexpr (Architecture == lbmpy::Arch::CPU && std::is_same_v<FloatType, double>) {
+      auto const &lattice = get_lattice();
+      // Before/after incoming mass for the physical and auxiliary recipients on each side.
+      std::array<double, 8> mass{};
+      for (auto &block : *lattice.get_blocks()) {
+        auto *pdf = block.template getData<PdfField>(m_pdf_field_id);
+        auto *velocity = block.template getData<VectorField>(m_velocity_field_id);
+        auto *force = block.template getData<VectorField>(m_last_applied_force_field_id);
+        const int origin_x = lattice.get_block_corner(block, true)[0];
+        for (int side = 0; side < 2; ++side) {
+          const int cut = (*m_isolated_core_cuts)[side];
+          const int toward_reservoir = side == 0 ? -1 : 1;
+          for (int cx : {-1, 1}) {
+            // For a cut at k, the two receiving cells are k-1 (west) and k (east).
+            const int x = (cx > 0 ? cut : cut - 1) - origin_x;
+            if (x < 0 || x >= int(pdf->xSize())) continue;
+            const int mass_index = 4 * side + (cx == toward_reservoir ? 0 : 2);
+            for (uint_t q = 0; q < Stencil::Size; ++q) {
+              const auto dir = Stencil::dir[q];
+              if (stencil::cx[dir] != cx) continue;
+              // The five D3Q19 crossing directions are one axial and four diagonals.
+              const bool axial = stencil::cy[dir] == 0 && stencil::cz[dir] == 0;
+              const double reference = m_density * (axial ? 1.0 / 18.0 : 1.0 / 36.0);
+              for (int y = 0; y < int(pdf->ySize()); ++y) {
+                for (int z = 0; z < int(pdf->zSize()); ++z) {
+                  auto &population = pdf->get(x, y, z, q);
+                  if (m_trace_virtual_core) {
+                    mass[mass_index] += population;
+                    mass[mass_index + 1] += reference;
+                  }
+                  population = reference;
+                }
+              }
+            }
+            for (int y = 0; y < int(pdf->ySize()); ++y) {
+              for (int z = 0; z < int(pdf->zSize()); ++z) {
+                const Cell cell(x, y, z);
+                lbm::accessor::Vector::set(velocity, lbm::accessor::Velocity::get(pdf, force, cell), cell);
+              }
+            }
+          }
+        }
+      }
+      m_pending_ghost_comm.set(GhostComm::PDF);
+      m_pending_ghost_comm.set(GhostComm::VEL);
+      if (m_trace_virtual_core) {
+        MPI_Allreduce(MPI_IN_PLACE, mass.data(), mass.size(), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        int rank;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        if (rank == 0) {
+          std::ofstream out("LBM_IsolationMass.out", std::ios::app);
+          out.precision(17);
+          out << ++m_isolation_update;
+          for (double value : mass) out << ' ' << value;
+          out << '\n';
+        }
+      }
+    }
+  }
 
 public:
 void integrate() override

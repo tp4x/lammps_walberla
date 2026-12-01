@@ -49,8 +49,7 @@ The nocoup control retains MD, OBMD and LBM while disabling feedback.
 `lammps.out` covers the final integration interval (16,000 steps by default),
 including its configured in-loop outputs. The seed and 2,000-step default
 warmup run separately from that interval. Inspect the logs, profiles and
-provenance before comparing timings. See the [Codex instructions](AGENTS.md)
-and [other production cases](../../tests/production/PORTABLE.md).
+provenance before comparing timings. See the [other production cases](../../tests/production/PORTABLE.md).
 
 Set `LB_DIAGNOSTICS=0` to disable reconstruction diagnostics for timing
 after validating the same configuration. Use a consistent setting for all
