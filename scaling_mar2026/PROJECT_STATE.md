@@ -71,3 +71,40 @@ validation and scaling. This file records current simulation and deliverable wor
   uses the source-only decks in tests/production. The launcher generates
   starting states and records executable and run provenance. Script staging was checked with a mock MPI launcher. Compute-node
   execution of the portable launcher remains to be verified.
+
+## ARC scaling, 2026-11-24
+
+- The ARC campaign in `scaling/strong_scaling_eq_arc_20261124/` covers three
+  fixed boxes, two coupling modes and 32–2048 ranks. All 42 inputs were
+  generated and checked. MPI binding probe 268121 passed. ARC needs all
+  eight homogeneous AMD nodes for 2048 ranks.
+- Original seed files are absent. This campaign uses the documented
+  10,000-step DPD regeneration procedure. The seed and smoke tests are in
+  `tests/strong_scaling_eq_arc_20261124/`. Build job 268115 lacked GCC 13
+  on its compute node. The head-node GCC 13 build succeeded. Initial seed jobs
+  268128–268130 failed to load `libjpeg.so.62`. The bundled JPEG library
+  and UCX transport passed the two-node DPD smoke 268182.
+- The corrected chain is seed jobs 268183–268185, smoke jobs 268186–268191
+  and benchmark jobs 268192–268233. Collectors 268234 and 268235 write
+  `scaling_arc.csv` and the log–log plot. The 2048-rank cases need all eight
+  homogeneous nodes. Slurm's 24 November test estimated first availability
+  on 1 December. Small and medium seeds and both smoke modes passed.
+- At 11:46 CET, 36 of 42 timings were verified. All sizes and both modes
+  completed through 1024 ranks. Only six 2048-rank cases and the final
+  collector remain queued. The refreshed CSV and comparison plot give
+  geometric mean ARC runtime of 1.161× Karolina across 36 matches and
+  0.372× Deucalion across 33 matches.
+
+## ARC profiling and OBMD optimization
+
+- Profiles 268502–268505 tied the small-box scaling limit to OBMD deletion
+  collectives. At 1024 ranks they took 2.385 s per 2,000 steps, versus
+  0.004 s for scans and 0.016 s for LBM integration. The archived 45.263 s
+  loop did not reproduce (17.133 s repeat). Evidence is in
+  `tests/arc_bottleneck_profile_20261124/`.
+- The opt-in atomic `obmd/opt` style cuts deletion collectives from eight
+  to two per exchange and packs buffer counts. Separate GCC 13 build and
+  paired jobs 268510–268511 and 268513–268514 passed. The 1024-rank loops
+  were 2.25× and 1.61× faster. The 32-rank particle states and momentum
+  ledgers matched byte for byte, including high turnover. See
+  `tests/arc_obmd_opt_20261124/` for the build and validation records.
