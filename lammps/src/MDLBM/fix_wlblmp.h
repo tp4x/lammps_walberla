@@ -113,10 +113,9 @@ std::vector<double> compute_md_stress_region(
                              bool share_normal_flux = false);
   void relax_interface_velocity(int component);
   void sample_relaxation_velocity(int component);
-  bool velocity_relaxation_active() const {
-    return velocity_relaxation > 0.0 &&
-           (flow_mode == "US" || (flow_mode == "shear" && shear_normal_relaxation));
-  }
+  void configure_virtual_core_isolation();
+  bool isolate_virtual_core = false;
+  bool velocity_relaxation_active() const;
   bool shear_normal_relaxation = false;
   bool relaxation_via_obmd = false;
   std::array<std::array<double, 3>, 2> obmd_relaxation_force{};

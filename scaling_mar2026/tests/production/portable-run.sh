@@ -12,6 +12,16 @@ work=${2:?Specify a new run directory}
 [[ ${LAMMPS_BIN:?Set LAMMPS_BIN to the rebuilt LAMMPS executable} = /* && -x "$LAMMPS_BIN" ]]
 export SLURM_NTASKS=${SLURM_NTASKS:-${MPI_RANKS:-1}} OMP_NUM_THREADS=1
 read -r -a mpi <<< "${MPI_LAUNCH:-mpirun -np}"
+isolate_virtual_core=${MULTIXSCALE_ISOLATE_VIRTUAL_CORE:-0}
+case "$isolate_virtual_core" in
+    0) ;;
+    1)
+        if [[ "$case_name" == shear || "$case_name" == obmd || ${COUPLING_MODE:-coupled} != coupled ]]; then
+            printf 'Virtual LBM core isolation requires a coupled equilibrium, ultrasound or gel run.\n' >&2
+            exit 2
+        fi;;
+    *) printf 'MULTIXSCALE_ISOLATE_VIRTUAL_CORE must be 0 or 1.\n' >&2; exit 2;;
+esac
 for name in ${!MULTIXSCALE_@} ${!LB_COUPLING_@}; do unset "$name"; done
 export FLOW_MODE=EQ COUPLING_MODE=${COUPLING_MODE:-coupled}
 if [[ "$case_name" != equilibrium && "$COUPLING_MODE" != coupled ]]; then
@@ -102,6 +112,7 @@ path.write_text(json.dumps(reference, indent=2) + "\n")
 PY
 fi
 
+if [[ "$isolate_virtual_core" == 1 ]]; then export MULTIXSCALE_ISOLATE_VIRTUAL_CORE=1; fi
 export MULTIXSCALE_POST_STREAM=1 MULTIXSCALE_SECOND_ORDER_FACE=1
 if [[ ${LB_DIAGNOSTICS:-1} == 1 ]]; then export LB_COUPLING_DIAGNOSTICS=1; fi
 case "$case_name" in
@@ -125,10 +136,12 @@ import parameters as p
 import settings as s
 
 steps = int(os.environ.get("RUN_STEPS", (s.DISCARD + s.CYCLES) * s.PERIOD))
+snapshot = "write_data geometry.data nocoeff\n" if os.environ.get("GEL_SNAPSHOT") == "1" else ""
 Path("stage.in").write_text(
     f"run {s.EQ_STEPS}\n"
     f"fix_modify 3 start_ultrasound {s.AMPLITUDE} {1 / (p.dt * s.PERIOD):.17g}\n"
     f"run {steps} pre no\n"
+    + snapshot
 )
 PY
         ;;
@@ -137,3 +150,7 @@ python3 input.py
 env | LC_ALL=C sort | awk -F= '$1 ~ /^(MULTIXSCALE_|LB_COUPLING_|FLOW_MODE$|COUPLING_MODE$|GEL_WIDTH$|SHEAR_RATE_MD$)/' > coupling_options.txt
 sha256sum equilibrated.data box.yaml eq_reference.json in.simulation stage.in > inputs.sha256
 run_lammps in.simulation lammps
+if [[ "$isolate_virtual_core" == 1 ]] && ! grep -Fq 'WLBLMP virtual core isolation active' lammps.out; then
+    printf 'The selected LAMMPS binary did not confirm virtual core isolation. Check the build and linked libraries.\n' >&2
+    exit 1
+fi

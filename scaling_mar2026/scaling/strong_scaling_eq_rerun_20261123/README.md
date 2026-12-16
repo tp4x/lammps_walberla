@@ -6,7 +6,7 @@ The 32-rank smoke jobs 5481156–5481161 gate each size's production jobs. The f
 
 The small, medium and largest boxes are 160×32×32, 240×48×48 and 320×64×64. Input density is 3, temperature 1, DPD conservative coefficient 209.6 and friction 4.5. Input files identify full geometry, time step and units. The medium and large seeds were generated with 10,000 periodic DPD steps. Their original equilibration records are in tests/scaling_eq_current_smoke_20261121/md. The coupled state and transport conservation need independent physical validation. These timings benchmark the implementation and chosen states.
 
-Use python3 analyze.py partial with project Python modules to inspect completed cases; python3 analyze.py plot requires all 42. Output is a log–log simulation-time plot and raw CSV. The ARM handoff is in this campaign folder.
+Use python3 analyze.py partial with project Python modules to inspect completed cases; python3 analyze.py plot requires all 42. Output is a log–log simulation-time plot and raw CSV.
 
 ## Completed results
 

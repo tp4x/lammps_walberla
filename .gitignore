@@ -5,7 +5,6 @@ c*.sh
 lammps/build*
 test*.sh
 Testing
-codex-code-mode-host
 
 lammps_bckp
 
