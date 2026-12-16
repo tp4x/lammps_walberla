@@ -761,15 +761,32 @@ if (coupled == 1) {
   MathExtra::zero3(vnewl);
   MathExtra::zero3(vnewr);
 
-  // delete particles that cross the open boundaries after first half of velocity-Verlet algorithm
-  try_deleting(iregion, vnewl, vnewr);
-  try_deleting(iregion2, vnewl, vnewr);
+  // OBMD/opt: use the reduced-communication path for atoms with static buffer regions.
+  const bool optimized = mode == ATOM && strcmp(style, "obmd/opt") == 0 &&
+      !iregion->dynamic && !iregion->varshape && !iregion2->dynamic && !iregion2->varshape;
+
+  // OBMD/opt: one pass before insertion deletes candidates at both x boundaries.
+  try_deleting(iregion, vnewl, vnewr, optimized);
+  if (!optimized) try_deleting(iregion2, vnewl, vnewr);
 
     int deleted_after_first_delete = ndeleted;
 
-  // count number of particles in left/right buffer
-  cnt_left = group->count(igroup, iregion);
-  cnt_right = group->count(igroup, iregion2);
+  // OBMD/opt: count both buffer populations in one atom traversal and MPI reduction.
+  if (optimized) {
+    bigint counts[2]{};
+    for (int i = 0; i < atom->nlocal; ++i) {
+      if (!(atom->mask[i] & groupbit)) continue;
+      const auto *x = atom->x[i];
+      counts[0] += iregion->match(x[0], x[1], x[2]);
+      counts[1] += iregion2->match(x[0], x[1], x[2]);
+    }
+    MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_LMP_BIGINT, MPI_SUM, world);
+    cnt_left = counts[0];
+    cnt_right = counts[1];
+  } else {
+    cnt_left = group->count(igroup, iregion);
+    cnt_right = group->count(igroup, iregion2);
+  }
 
   // calculate number of particles needed for insertion
   ninsert_left = -static_cast<int>((static_cast<double>(cnt_left) / mol_len - alpha * nbuf) *
@@ -784,18 +801,17 @@ if (coupled == 1) {
 
   int inserted_after_insert = ninserted;
 
-  // deletes again, just in case part of newly inserted molecule is not inside box
-  try_deleting(iregion, vnewl, vnewr);
-  try_deleting(iregion2, vnewl, vnewr);
+  // OBMD/opt: check both boundaries with one pass after insertion as well.
+  try_deleting(iregion, vnewl, vnewr, optimized);
+  if (!optimized) try_deleting(iregion2, vnewl, vnewr);
 
   int deleted_after_second_delete = ndeleted;
   
   // The old unweighted buffer masses were unused. Force normalization is
   // computed by the g_par/g_perp routines; mass diagnostics are below.
 
-  // Sum both face impulses in one collective. Each component is independent,
-  // so packing the six values preserves the deletion momentum accounting while
-  // removing one MPI collective from every OBMD pre_exchange call.
+  // Shared OBMD optimization: reduce the six deletion impulse components for both faces
+  // in one collective. Both fix styles use this reduction.
   double vnew_faces[6] = {vnewl[0], vnewl[1], vnewl[2],
                           vnewr[0], vnewr[1], vnewr[2]};
   double vnew_faces_all[6];
@@ -965,7 +981,7 @@ if (update->ntimestep % 2800 == 0) {
    maxtag_all = current max atom ID for all atoms
    maxmol_all = current max molecule ID for all atoms
 ------------------------------------------------------------------------- */
-void FixObmdMerged::try_deleting(Region *region, double *vnewl, double *vnewr)
+void FixObmdMerged::try_deleting(Region *region, double *vnewl, double *vnewr, bool optimized)
 {
   const CouplingProfile::Scope timer(CouplingProfile::OBMD_DELETE, update->ntimestep);
 
@@ -1007,23 +1023,29 @@ void FixObmdMerged::try_deleting(Region *region, double *vnewl, double *vnewr)
     }
   }
 
-  int nall, nbefore;
+  // OBMD/opt: the global count is enough to mark all local candidates.
+  // The legacy selection uses MPI_Scan to find each rank's position in the global list.
+  int nall, nbefore = ncount;
   {
     const CouplingProfile::Scope collective_timer(CouplingProfile::OBMD_DELETE_COLLECTIVES,
                                                   update->ntimestep);
     MPI_Allreduce(&ncount, &nall, 1, MPI_INT, MPI_SUM, world);
-    MPI_Scan(&ncount, &nbefore, 1, MPI_INT, MPI_SUM, world);
+    if (!optimized) MPI_Scan(&ncount, &nbefore, 1, MPI_INT, MPI_SUM, world);
   }
+  // OBMD/opt: a zero global count lets every rank skip marking and removal.
+  if (optimized && nall == 0) return;
   nbefore -= ncount;
 
   ndel = 0;
   for (i = 0; i < nlocal; i++) mark[i] = 0;
 
-  // atomic deletions
-  // choose atoms randomly across all procs and mark them for deletion
-  // shrink eligible list as my atoms get marked
-  // keep ndel,ncount,nall,nbefore current after each atom deletion
-  if (mode == ATOM) {
+  if (optimized) {
+    // OBMD/opt: mark all local candidates directly and consume the same random
+    // draws as the legacy loop. Both paths share the removal and impulse code below.
+    for (i = 0; i < ncount; ++i) mark[list[i]] = 1;
+    for (ndel = 0; ndel < nall; ++ndel) random->uniform();
+  } else if (mode == ATOM) {
+    // Legacy atomic deletion selects each candidate in random global order.
     while (nall) {
       iwhichglobal = static_cast<int>(nall * random->uniform());
       if (iwhichglobal < nbefore)
@@ -1643,7 +1665,8 @@ void FixObmdMerged::post_force(int vflag)
     for (auto &face : routed_force) std::fill(face, face+3, 0.0);
   }
 
-  // Normalize the two face forces with one atom traversal and one reduction.
+  // Shared OBMD optimization: normalize both face forces with one atom traversal
+  // and one MPI reduction. Both fix styles use this calculation.
   double parallel_norm[2]{};
   g_par_global_pair_charged(iregion, iregion2, step_parallel, parallel_norm);
   reg_force(vflag, iregion, momentumForce_left, step_parallel, parallel_norm[0]);

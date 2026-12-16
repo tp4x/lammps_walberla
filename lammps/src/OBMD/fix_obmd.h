@@ -151,7 +151,7 @@ class FixObmdMerged : public Fix {
   int ndeleted, ncount2, nmax, nmax2;
 
   void try_inserting(Region *, int, double *vnewl, double *vnewr);
-  void try_deleting(Region *, double *vnewl, double *vnewr);
+  void try_deleting(Region *, double *vnewl, double *vnewr, bool optimized = false);
   void reg_force(int, Region *, double *, int, double);
   void reg_force_perp(int, Region *, const double *, int, bool relaxation = false);
   double g_par_global(Region *, int);
